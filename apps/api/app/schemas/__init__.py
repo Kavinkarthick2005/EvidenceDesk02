@@ -5,10 +5,23 @@ from app.schemas.evaluation import (
     CorpusDocumentRef,
     EvaluationCase,
     EvaluationDataset,
+    EvaluationRunListItem,
+    EvaluationRunListResponse,
     ExpectedEvidenceRef,
 )
 from app.schemas.health import HealthResponse
-from app.schemas.retrieval import RetrievalRequest, RetrievalResponse, RetrievedChunk
+from app.schemas.retrieval import (
+    FusedRetrievedChunk,
+    LexicalRetrievalRequest,
+    LexicalRetrievalResponse,
+    LexicalRetrievedChunk,
+    RRFConfig,
+    RerankedRetrievedChunk,
+    RetrievalRequest,
+    RetrievalResponse,
+    RetrievalStrategy,
+    RetrievedChunk,
+)
 
 __all__ = [
     "CorpusDocumentRef",
@@ -16,9 +29,18 @@ __all__ = [
     "DocumentResponse",
     "EvaluationCase",
     "EvaluationDataset",
+    "EvaluationRunListItem",
+    "EvaluationRunListResponse",
     "ExpectedEvidenceRef",
+    "FusedRetrievedChunk",
     "HealthResponse",
+    "LexicalRetrievalRequest",
+    "LexicalRetrievalResponse",
+    "LexicalRetrievedChunk",
+    "RRFConfig",
+    "RerankedRetrievedChunk",
     "RetrievalRequest",
     "RetrievalResponse",
+    "RetrievalStrategy",
     "RetrievedChunk",
 ]

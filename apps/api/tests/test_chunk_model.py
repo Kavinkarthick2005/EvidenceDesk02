@@ -105,11 +105,10 @@ def test_chunk_metadata_registered() -> None:
 
     # Check foreign keys
     foreign_keys = list(table.foreign_keys)
-    assert len(foreign_keys) == 1
-    fk = foreign_keys[0]
-    assert fk.column.table.name == "documents"
-    assert fk.column.name == "id"
-    assert fk.ondelete == "CASCADE"
+    assert len(foreign_keys) >= 1
+    doc_fks = [fk for fk in foreign_keys if fk.column.table.name == "documents" and fk.column.name == "id"]
+    assert len(doc_fks) >= 1
+    assert doc_fks[0].ondelete == "CASCADE"
 
     # Check indexes
     index_columns = {col.name for idx in table.indexes for col in idx.columns}

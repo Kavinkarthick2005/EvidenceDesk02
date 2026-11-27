@@ -22,12 +22,25 @@ from app.services.exceptions import (
     InvalidQueryError,
     InvalidScoreThresholdError,
     InvalidTopKError,
+    RerankerCandidateLimitError,
+    RerankerConfigurationError,
+    RerankerDisabledError,
+    RerankerError,
+    RerankerInferenceError,
     RetrievalError,
     UnsupportedDocumentTypeError,
 )
+from app.services.fusion import (
+    FusedRetrievedChunk,
+    RRFConfig,
+    RetrievalStrategy,
+    reciprocal_rank_fusion,
+)
 from app.services.ingestion import IngestionResult, IngestionService
+from app.services.lexical import LexicalRetrievalService, register_sqlite_fulltext_functions
 from app.services.qa import QuestionAnsweringService
 from app.services.retrieval import RetrievalService
+from app.schemas.retrieval import RerankedRetrievedChunk
 
 __all__ = [
     "ChunkPersistenceError",
@@ -44,6 +57,7 @@ __all__ = [
     "EmbeddingService",
     "EmptyChunkSetError",
     "EmptyDocumentError",
+    "FusedRetrievedChunk",
     "IngestionChunkingError",
     "IngestionError",
     "IngestionExtractionError",
@@ -53,8 +67,19 @@ __all__ = [
     "InvalidQueryError",
     "InvalidScoreThresholdError",
     "InvalidTopKError",
+    "LexicalRetrievalService",
     "QuestionAnsweringService",
+    "RRFConfig",
+    "RerankedRetrievedChunk",
+    "RerankerCandidateLimitError",
+    "RerankerConfigurationError",
+    "RerankerDisabledError",
+    "RerankerError",
+    "RerankerInferenceError",
     "RetrievalError",
     "RetrievalService",
+    "RetrievalStrategy",
     "UnsupportedDocumentTypeError",
+    "reciprocal_rank_fusion",
+    "register_sqlite_fulltext_functions",
 ]

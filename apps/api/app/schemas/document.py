@@ -21,6 +21,17 @@ class DocumentResponse(BaseModel):
     status: DocumentStatus = Field(description="Current processing lifecycle status")
     created_at: datetime = Field(description="Timestamp when the document was uploaded")
     updated_at: datetime = Field(description="Timestamp when the document record was last updated")
+    workspace_id: uuid.UUID | None = Field(default=None, description="Workspace ID owning the document")
+    created_by_user_id: uuid.UUID | None = Field(default=None, description="User ID who uploaded the document")
+
+
+class DocumentListResponse(BaseModel):
+    """Paginated document listing response."""
+
+    items: list[DocumentResponse] = Field(description="List of document metadata items")
+    total: int = Field(description="Total count of documents in the workspace matching filter")
+    skip: int = Field(default=0, description="Offset pagination index")
+    limit: int = Field(default=50, description="Maximum documents returned")
 
 
 class DocumentDeleteResponse(BaseModel):

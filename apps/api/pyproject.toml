@@ -27,10 +27,25 @@ dependencies = [
 [project.optional-dependencies]
 test = [
     "pytest>=8.0.0",
+    "ruff>=0.5.0",
 ]
 
 [tool.setuptools.package-data]
 "app.chunking" = ["assets/*.tiktoken"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = [
+    "E501",  # line too long (> 120 chars handled by formatter)
+    "E402",  # module level import not at top of file (alembic env.py sys.path)
+    "B008",  # do not perform function call Depends in argument defaults (FastAPI standard)
+    "F401",  # unused imports in existing codebase
+    "F841",  # unused local variables in existing test fixtures
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -41,6 +56,8 @@ filterwarnings = [
 ]
 markers = [
     "integration: mark test as integration test requiring live services or model weights",
+    "live_eval: mark test as requiring live evaluation infrastructure",
+    "ollama_live: mark test as requiring live local Ollama daemon",
 ]
 
 

@@ -59,10 +59,11 @@ class EvidenceSourceMapping(BaseModel):
         description="Exact extracted textual content of the chunk.",
     )
     score: float = Field(
-        description="Cosine similarity score (1.0 - cosine_distance).",
+        description="Relevance score (cosine similarity for dense, RRF score for hybrid, ts_rank_cd for lexical).",
     )
-    cosine_distance: float = Field(
-        description="Raw cosine distance from vector similarity search.",
+    cosine_distance: float | None = Field(
+        default=None,
+        description="Raw cosine distance from vector similarity search (None for lexical or fused chunks).",
     )
     page_number: int | None = Field(
         default=None,

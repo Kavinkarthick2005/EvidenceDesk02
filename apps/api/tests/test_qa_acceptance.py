@@ -35,6 +35,7 @@ from app.services.embedding import EmbeddingService
 from app.services.ingestion import IngestionResult, IngestionService
 from app.services.retrieval import RetrievalService
 from app.storage.local import LocalStorageService
+from tests.conftest import get_isolated_test_database_url
 
 
 class AcceptanceEmbeddingProvider:
@@ -137,7 +138,9 @@ def acceptance_context(
     3. Storage operations write into a dedicated temporary directory.
     4. Upon test completion, outer transaction rollback ensures 0 records persist in PostgreSQL.
     """
+    test_db_url = get_isolated_test_database_url()
     settings = Settings(
+        DATABASE_URL=test_db_url,
         DOCUMENT_STORAGE_PATH=str(tmp_path / "acceptance_storage"),
         _env_file=None,
     )
@@ -426,7 +429,8 @@ def test_qa_e2e_cascading_deletion_and_cleanup(
 
 def test_qa_e2e_database_rollback_isolation_proof() -> None:
     """Explicitly prove that savepoint rollback guarantees zero persistent database mutation."""
-    settings = Settings(_env_file=None)
+    test_db_url = get_isolated_test_database_url()
+    settings = Settings(DATABASE_URL=test_db_url, _env_file=None)
     try:
         engine = sa.create_engine(settings.DATABASE_URL)
         with engine.connect() as probe_conn:

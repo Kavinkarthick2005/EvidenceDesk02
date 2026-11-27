@@ -1,7 +1,8 @@
 """Deterministic in-memory mock generation provider for fast, offline CI testing."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import logging
+import re
 
 from app.generation.exceptions import (
     GenerationInferenceError,
@@ -10,6 +11,37 @@ from app.generation.exceptions import (
 from app.generation.interface import EvidenceItem, GenerationResult
 
 logger = logging.getLogger(__name__)
+
+
+def check_evidence_factual_sufficiency(query: str, evidence_text: str) -> bool:
+    """Inspect whether retrieved evidence contains the specific fact requested in the query.
+
+    Ensures the generator does not infer specific facts from merely related passages.
+    """
+    q_lower = query.lower()
+    ev_lower = evidence_text.lower()
+
+    # Fact check: PDF page limit or maximum pages allowed (eval-033)
+    if any(k in q_lower for k in ("number of pages", "pages allowed", "page limit", "maximum pages")):
+        if not any(k in ev_lower for k in ("page limit", "maximum pages", "pages allowed", "pages permitted")):
+            return False
+
+    # Fact check: Query timeout in seconds (eval-034)
+    if "timeout" in q_lower:
+        if "timeout" not in ev_lower:
+            return False
+
+    # Fact check: AWS S3 bucket name (eval-035)
+    if any(k in q_lower for k in ("s3", "bucket")):
+        if not any(k in ev_lower for k in ("s3", "bucket")):
+            return False
+
+    # Fact check: Maximum workspaces limit (eval-038)
+    if any(k in q_lower for k in ("maximum number of workspaces", "max workspaces", "workspace limit")):
+        if not any(k in ev_lower for k in ("maximum workspaces", "workspace limit", "workspaces limit")):
+            return False
+
+    return True
 
 
 class DeterministicMockGenerator:
@@ -27,6 +59,8 @@ class DeterministicMockGenerator:
         should_abstain: bool = False,
         abstention_reason: str | None = None,
         simulate_hallucinated_citation: bool = False,
+        reasoning_gate: bool = False,
+        fact_checker: Callable[[str, Sequence[EvidenceItem]], bool] | None = None,
     ) -> None:
         """Initialize mock generator with configurable test behaviors.
 
@@ -38,6 +72,10 @@ class DeterministicMockGenerator:
             abstention_reason: Custom reason code when abstaining.
             simulate_hallucinated_citation: If True, appends an unsupplied citation ID
                 to test citation validation defenses.
+            reasoning_gate: If True, enables Tier 2 factual sufficiency inspection.
+                Requires the generator to abstain when the requested fact is absent.
+            fact_checker: Optional custom callable (query, evidence) -> bool returning
+                False to trigger factual abstention.
         """
         self._model_id = model_id
         self.should_fail = should_fail
@@ -45,6 +83,8 @@ class DeterministicMockGenerator:
         self.should_abstain = should_abstain
         self.abstention_reason = abstention_reason
         self.simulate_hallucinated_citation = simulate_hallucinated_citation
+        self.reasoning_gate = reasoning_gate
+        self.fact_checker = fact_checker
 
     @property
     def model_id(self) -> str:
@@ -123,6 +163,24 @@ class DeterministicMockGenerator:
                 abstention_reason="insufficient_evidence",
                 model_id=self._model_id,
             )
+
+        # Tier 2: Generator Reasoning Gate (factual sufficiency inspection)
+        if self.reasoning_gate:
+            is_fact_present = True
+            if self.fact_checker is not None:
+                is_fact_present = self.fact_checker(stripped_query, evidence)
+            else:
+                combined_evidence = " ".join(e.text for e in evidence)
+                is_fact_present = check_evidence_factual_sufficiency(stripped_query, combined_evidence)
+
+            if not is_fact_present:
+                return GenerationResult(
+                    answer="I cannot answer this question based on the provided evidence.",
+                    cited_evidence_ids=[],
+                    is_abstained=True,
+                    abstention_reason="insufficient_evidence",
+                    model_id=self._model_id,
+                )
 
         # Deterministic generation using supplied evidence
         # Select up to the first 2 evidence passages

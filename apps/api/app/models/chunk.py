@@ -13,6 +13,9 @@ from app.db.base import Base
 if TYPE_CHECKING:
     from app.models.document import Document
     from app.models.embedding import ChunkEmbedding
+    from app.models.workspace import Workspace
+
+DEFAULT_WORKSPACE_ID = uuid.UUID("00000000-0000-0000-0000-000000000002")
 
 
 class Chunk(Base):
@@ -36,6 +39,14 @@ class Chunk(Base):
         nullable=False,
         index=True,
         doc="Foreign key to the parent Document.",
+    )
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        sa.UUID(as_uuid=True),
+        sa.ForeignKey("workspaces.id", ondelete="CASCADE", name="fk_chunks_workspace_id_workspaces"),
+        nullable=False,
+        default=DEFAULT_WORKSPACE_ID,
+        index=True,
+        doc="Foreign key to the parent Workspace.",
     )
     chunk_index: Mapped[int] = mapped_column(
         sa.Integer,
@@ -115,23 +126,52 @@ class Chunk(Base):
         nullable=False,
         doc="Timezone-aware timestamp recording when the chunk record was last modified.",
     )
+    tsv: Mapped[Any | None] = mapped_column(
+        sa.Text().with_variant(postgresql.TSVECTOR, "postgresql"),
+        server_default=sa.FetchedValue(),
+        nullable=True,
+        deferred=True,
+        doc="Generated PostgreSQL tsvector column for full-text search.",
+    )
 
     # Relationships
     document: Mapped["Document"] = relationship(
         "Document",
         back_populates="chunks",
+        foreign_keys=[document_id],
+    )
+    workspace: Mapped["Workspace"] = relationship(
+        "Workspace",
+        foreign_keys=[workspace_id],
     )
     embeddings: Mapped[list["ChunkEmbedding"]] = relationship(
         "ChunkEmbedding",
         back_populates="chunk",
         cascade="all, delete-orphan",
+        foreign_keys="[ChunkEmbedding.chunk_id]",
     )
 
     __table_args__ = (
         sa.UniqueConstraint(
+            "id",
+            "workspace_id",
+            name="uq_chunks_id_workspace",
+        ),
+        sa.UniqueConstraint(
             "document_id",
             "chunk_index",
             name="uq_chunks_document_chunk_index",
+        ),
+        sa.Index(
+            "ix_chunks_workspace_doc",
+            "workspace_id",
+            "document_id",
+        ),
+        sa.ForeignKeyConstraint(
+            ["document_id", "workspace_id"],
+            ["documents.id", "documents.workspace_id"],
+            ondelete="CASCADE",
+            name="fk_chunks_document_workspace",
         ),
         sa.CheckConstraint(
             "chunk_index >= 0",

@@ -26,6 +26,7 @@ from app.services.exceptions import (
     RetrievalError,
 )
 from app.services.retrieval import RetrievalService
+from tests.conftest import get_isolated_test_database_url
 
 # Register sqlite adapter for list so in-memory SQLite tests can handle vector JSON
 sqlite3.register_adapter(list, json.dumps)
@@ -401,11 +402,19 @@ def test_provider_error_raises_retrieval_error(
 
 def test_postgresql_native_pgvector_search() -> None:
     """Verify native PostgreSQL pgvector <=> operator with real transactional execution and rollback."""
-    pg_url = "postgresql+psycopg://evidencedesk:replace_with_a_local_secret@127.0.0.1:5432/evidencedesk"
     try:
-        engine = sa.create_engine(pg_url)
+        pg_url = get_isolated_test_database_url()
+    except RuntimeError as err:
+        pytest.skip(f"Isolated test database not available: {err}")
+    try:
+        engine = sa.create_engine(pg_url, connect_args={"connect_timeout": 1})
         with engine.connect() as conn:
             conn.execute(sa.text("SELECT 1"))
+            res = conn.execute(sa.text(
+                "SELECT column_name FROM information_schema.columns WHERE table_name='chunks' AND column_name='tsv'"
+            ))
+            if not res.fetchall():
+                pytest.skip("Local PostgreSQL chunks table does not have 'tsv' column; migrations not up to date.")
     except Exception:
         pytest.skip("Local PostgreSQL pgvector container is not reachable.")
 

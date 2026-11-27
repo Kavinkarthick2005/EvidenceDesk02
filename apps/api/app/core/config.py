@@ -82,6 +82,23 @@ class Settings(BaseSettings):
     EMBEDDING_DEVICE: str = "cpu"
     EMBEDDING_NUM_THREADS: int | None = None
 
+    # Retrieval and fusion configuration
+    RETRIEVAL_STRATEGY: str = "dense_only"
+    RETRIEVAL_TOP_K: int = 5
+    RRF_K: int = 60
+    RRF_DENSE_WEIGHT: float = 1.0
+    RRF_LEXICAL_WEIGHT: float = 1.0
+
+    # Reranking configuration (disabled by default)
+    RERANKER_ENABLED: bool = False
+    RERANKER_PROVIDER: str = "none"
+    RERANKER_MODEL: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    RERANKER_TOP_N: int = 5
+    RERANKER_MAX_CANDIDATES: int = 50
+    RERANKER_BATCH_SIZE: int = 16
+    RERANKER_FUSION_ALPHA: float | None = None
+    RERANKER_ABSTENTION_THRESHOLD: float | None = None
+
     # Generation configuration
     GENERATION_PROVIDER: str = "mock"
     GENERATION_MODEL: str = "mock-generator-v1"
@@ -99,6 +116,72 @@ class Settings(BaseSettings):
         default=None,
         description="Optional keep_alive parameter for Ollama model memory caching (e.g. '5m').",
     )
+
+    # API Security and Access Control
+    AUTH_ENABLED: bool | None = Field(
+        default=None,
+        description="Explicit flag to enforce API authentication. Defaults to True in production and False in development.",
+    )
+    API_KEY: str | None = Field(
+        default=None,
+        repr=False,
+        description="Client API key for accessing document and QA endpoints.",
+    )
+    ADMIN_API_KEY: str | None = Field(
+        default=None,
+        repr=False,
+        description="Administrative API key for evaluation benchmark and administrative endpoints.",
+    )
+
+    # CORS Configuration
+    CORS_ALLOWED_ORIGINS: list[str] = Field(
+        default=["http://localhost:3000", "http://127.0.0.1:3000"],
+        description="List of allowed origins for Cross-Origin Resource Sharing (CORS).",
+    )
+
+    @property
+    def auth_is_active(self) -> bool:
+        """Resolve whether API authentication is active.
+
+        Defaults to True in production environments to fail closed against
+        unauthenticated public access. In development and test, defaults to
+        False unless AUTH_ENABLED is explicitly True or an API key is provided.
+        """
+        if self.AUTH_ENABLED is not None:
+            return self.AUTH_ENABLED
+        if self.APP_ENV.lower() == "production":
+            return True
+        return bool(self.API_KEY or self.ADMIN_API_KEY)
+
+    @model_validator(mode="after")
+    def validate_security_configuration(self) -> Self:
+        """Enforce strict production security containment and key hygiene.
+
+        Fails closed if running in production without explicit credentials
+        or with auth disabled.
+        """
+        is_prod = self.APP_ENV.lower() == "production"
+
+        if is_prod and self.AUTH_ENABLED is False:
+            raise ValueError(
+                "Unsafe production configuration: AUTH_ENABLED cannot be disabled when APP_ENV is 'production'."
+            )
+
+        if is_prod or (self.AUTH_ENABLED is True):
+            if not self.API_KEY or not self.API_KEY.strip():
+                raise ValueError(
+                    f"Security configuration error: API_KEY must be provided and non-empty when auth is active (APP_ENV='{self.APP_ENV}')."
+                )
+            if not self.ADMIN_API_KEY or not self.ADMIN_API_KEY.strip():
+                raise ValueError(
+                    f"Security configuration error: ADMIN_API_KEY must be provided and non-empty when auth is active (APP_ENV='{self.APP_ENV}')."
+                )
+            if self.API_KEY.strip() == self.ADMIN_API_KEY.strip():
+                raise ValueError(
+                    "Security configuration error: ADMIN_API_KEY must be distinct from standard API_KEY."
+                )
+
+        return self
 
     @property
     def resolved_document_storage_path(self) -> Path:

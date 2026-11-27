@@ -608,6 +608,11 @@ class GenerationEvaluator:
         score_threshold: float | None = None,
         dataset_id: str | None = None,
         split: str | None = None,
+        strategy: str | None = None,
+        rerank: bool | None = None,
+        rrf_config: Any | None = None,
+        fusion_alpha: float | None = None,
+        reranker_abstention_threshold: float | None = None,
     ) -> GenerationEvaluationReport:
         """Evaluate complete pipeline via QuestionAnsweringService.answer_question.
 
@@ -619,11 +624,38 @@ class GenerationEvaluator:
             t0 = time.perf_counter()
             error_cat: str | None = None
             try:
-                qa_resp: QAResponse = qa_service.answer_question(
-                    query=case.question,
-                    top_k=top_k,
-                    score_threshold=score_threshold,
-                )
+                qa_kwargs: dict[str, Any] = {
+                    "query": case.question,
+                    "top_k": top_k,
+                    "score_threshold": score_threshold,
+                }
+                if strategy is not None:
+                    qa_kwargs["strategy"] = strategy
+                if rerank is not None:
+                    qa_kwargs["rerank"] = rerank
+                if rrf_config is not None:
+                    qa_kwargs["rrf_config"] = rrf_config
+                if fusion_alpha is not None:
+                    qa_kwargs["fusion_alpha"] = fusion_alpha
+                if reranker_abstention_threshold is not None:
+                    qa_kwargs["reranker_abstention_threshold"] = reranker_abstention_threshold
+
+                try:
+                    qa_resp: QAResponse = qa_service.answer_question(**qa_kwargs)
+                except TypeError as te:
+                    if (
+                        (strategy is None or strategy == "dense_only")
+                        and not rerank
+                        and rrf_config is None
+                        and any(p in str(te) for p in ("strategy", "rerank", "rrf_config", "fusion_alpha", "reranker_abstention_threshold"))
+                    ):
+                        qa_resp = qa_service.answer_question(
+                            query=case.question,
+                            top_k=top_k,
+                            score_threshold=score_threshold,
+                        )
+                    else:
+                        raise
                 answer_text = qa_resp.answer
                 is_abstained = qa_resp.is_abstained
                 abstention_reason = qa_resp.abstention_reason

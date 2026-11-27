@@ -13,6 +13,9 @@ from app.db.base import Base
 if TYPE_CHECKING:
     from app.models.chunk import Chunk
     from app.models.document import Document
+    from app.models.workspace import Workspace
+
+DEFAULT_WORKSPACE_ID = uuid.UUID("00000000-0000-0000-0000-000000000002")
 
 
 class ChunkEmbedding(Base):
@@ -44,6 +47,14 @@ class ChunkEmbedding(Base):
         index=True,
         doc="Foreign key to the parent Document.",
     )
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        sa.UUID(as_uuid=True),
+        sa.ForeignKey("workspaces.id", ondelete="CASCADE", name="fk_chunk_embeddings_workspace_id_workspaces"),
+        nullable=False,
+        default=DEFAULT_WORKSPACE_ID,
+        index=True,
+        doc="Foreign key to the parent Workspace.",
+    )
     model_id: Mapped[str] = mapped_column(
         sa.String(100),
         nullable=False,
@@ -72,12 +83,36 @@ class ChunkEmbedding(Base):
     chunk: Mapped["Chunk"] = relationship(
         "Chunk",
         back_populates="embeddings",
+        foreign_keys=[chunk_id],
     )
     document: Mapped["Document"] = relationship(
         "Document",
+        foreign_keys=[document_id],
+    )
+    workspace: Mapped["Workspace"] = relationship(
+        "Workspace",
+        foreign_keys=[workspace_id],
     )
 
     __table_args__ = (
+        sa.ForeignKeyConstraint(
+            ["chunk_id", "workspace_id"],
+            ["chunks.id", "chunks.workspace_id"],
+            ondelete="CASCADE",
+            name="fk_chunk_embeddings_chunk_workspace",
+        ),
+        sa.ForeignKeyConstraint(
+            ["document_id", "workspace_id"],
+            ["documents.id", "documents.workspace_id"],
+            ondelete="CASCADE",
+            name="fk_chunk_embeddings_document_workspace",
+        ),
+        sa.Index(
+            "ix_chunk_embeddings_workspace_model",
+            "workspace_id",
+            "model_id",
+            "dimension",
+        ),
         sa.UniqueConstraint(
             "chunk_id",
             "model_id",

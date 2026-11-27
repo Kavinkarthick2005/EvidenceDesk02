@@ -36,6 +36,24 @@ class QARequest(BaseModel):
         le=1.0,
         description="Optional minimum cosine similarity score threshold for evidence retrieval.",
     )
+    strategy: str | None = Field(
+        default=None,
+        description="Optional retrieval strategy override ('dense_only', 'lexical_only', 'hybrid_rrf'). Defaults to server configuration (dense_only).",
+    )
+    rerank: bool | None = Field(
+        default=None,
+        description="Optional opt-in flag to enable cross-encoder reranking. Defaults to server configuration (disabled).",
+    )
+    fusion_alpha: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Optional alpha in [0.0, 1.0] for linear score fusion when reranking.",
+    )
+    reranker_abstention_threshold: float | None = Field(
+        default=None,
+        description="Optional raw cross-encoder logit threshold for Tier 1 coarse retrieval rejection.",
+    )
 
     @field_validator("query")
     @classmethod
@@ -111,6 +129,18 @@ class QAResponse(BaseModel):
     abstention_reason: str | None = Field(
         default=None,
         description="Reason code if abstained (e.g., 'no_evidence_found', 'missing_citations', 'citation_validation_failed').",
+    )
+    abstention_tier: str | None = Field(
+        default=None,
+        description="Evaluation tier responsible for abstention: 'tier_1_retrieval_gate', 'tier_2_generator_gate', 'tier_3_grounding_gate', or None if not abstained.",
+    )
+    reranker_abstention_threshold: float | None = Field(
+        default=None,
+        description="Configured raw cross-encoder logit threshold for Tier 1 coarse retrieval rejection, or None if gate was disabled.",
+    )
+    coarse_gate_enabled: bool = Field(
+        default=False,
+        description="True if the Tier 1 retrieval coarse gate was enabled during execution.",
     )
     has_citations: bool = Field(
         description="True if at least one valid citation was identified.",

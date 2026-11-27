@@ -42,8 +42,9 @@ def test_default_database_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def test_custom_database_components_assemble_url() -> None:
+def test_custom_database_components_assemble_url(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify that individual POSTGRES_* settings assemble into DATABASE_URL."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     settings = Settings(
         POSTGRES_USER="myuser",
         POSTGRES_PASSWORD="mypassword",
@@ -57,8 +58,9 @@ def test_custom_database_components_assemble_url() -> None:
     )
 
 
-def test_special_characters_encoded_in_database_url() -> None:
+def test_special_characters_encoded_in_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify special characters in database credentials are safely percent-encoded."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     special_user = "user@domain"
     special_pass = "p@ss:word#123%/test"
 

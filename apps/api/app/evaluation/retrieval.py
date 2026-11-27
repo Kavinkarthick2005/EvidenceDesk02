@@ -161,6 +161,22 @@ class RetrievalCaseEvaluation(BaseModel):
         default=None,
         description="For unanswerable queries: True if max candidate score < acceptance threshold or 0 chunks.",
     )
+    max_reranker_score: float | None = Field(
+        default=None,
+        description="Highest raw cross-encoder logit among returned candidates, or None if not reranked.",
+    )
+    reranker_abstention_threshold: float | None = Field(
+        default=None,
+        description="Configured raw cross-encoder logit threshold for Tier 1 coarse rejection.",
+    )
+    is_rejected_by_gate: bool | None = Field(
+        default=None,
+        description="True if candidate pool was rejected by the Tier 1 coarse retrieval gate.",
+    )
+    is_false_rejection: bool | None = Field(
+        default=None,
+        description="For answerable queries: True if query was falsely rejected by gate (0 chunks returned or max logit < threshold).",
+    )
     top_candidate_text: str | None = Field(
         default=None,
         description="Snippet of the top-ranked candidate chunk text for failure analysis.",
@@ -177,6 +193,14 @@ class RetrievalEvaluationMetrics(BaseModel):
     acceptance_threshold: float = Field(
         description="Configured cosine similarity threshold tau for unanswerable query rejection.",
     )
+    reranker_abstention_threshold: float | None = Field(
+        default=None,
+        description="Configured raw cross-encoder logit threshold for Tier 1 coarse retrieval rejection, or None if disabled.",
+    )
+    coarse_gate_enabled: bool = Field(
+        default=False,
+        description="True if the Tier 1 retrieval coarse gate was enabled during evaluation.",
+    )
 
     # Answerable queries evaluation
     answerable_count: int = Field(description="Total answerable queries evaluated (denominator for Recall and MRR).")
@@ -187,6 +211,14 @@ class RetrievalEvaluationMetrics(BaseModel):
     hit_at_1_count: int = Field(description="Absolute count of answerable queries with hit at rank 1.")
     hit_at_3_count: int = Field(description="Absolute count of answerable queries with hit at rank <= 3.")
     hit_at_5_count: int = Field(description="Absolute count of answerable queries with hit at rank <= 5.")
+    false_rejection_count: int = Field(
+        default=0,
+        description="Answerable queries falsely rejected by retrieval coarse gate.",
+    )
+    false_rejection_rate: float = Field(
+        default=0.0,
+        description="False Rejection Rate (FRR): false_rejection_count / answerable_count (or 0.0 if empty).",
+    )
     avg_first_relevant_score: float | None = Field(
         default=None,
         description="Average cosine similarity score of first relevant chunks, or None if answerable_count == 0.",
@@ -265,6 +297,7 @@ class RetrievalEvaluator:
         candidate_chunks: Sequence[RetrievedChunk],
         top_k: int | None = None,
         acceptance_threshold: float | None = None,
+        reranker_abstention_threshold: float | None = None,
     ) -> RetrievalCaseEvaluation:
         """Evaluate ranked retrieval results for a single evaluation case.
 
@@ -273,6 +306,7 @@ class RetrievalEvaluator:
             candidate_chunks: Ranked sequence of candidate chunks returned by retrieval.
             top_k: Maximum candidate rank to consider (defaults to instance setting).
             acceptance_threshold: Cosine similarity threshold for rejection check.
+            reranker_abstention_threshold: Optional raw cross-encoder logit threshold for Tier 1 coarse rejection.
 
         Returns:
             RetrievalCaseEvaluation detailing rank, scores, hits, and rejection verdict.
@@ -301,20 +335,42 @@ class RetrievalEvaluator:
             max_candidate_score = ranked_candidates[0].score
             top_candidate_text = ranked_candidates[0].text[:120].replace("\n", " ").strip()
 
+        # Extract raw cross-encoder logits if candidate chunks were reranked
+        raw_reranker_scores = [
+            c.reranker_score
+            for c in ranked_candidates
+            if getattr(c, "reranker_score", None) is not None
+            and isinstance(c.reranker_score, (int, float))
+            and not isinstance(c.reranker_score, bool)
+            and math.isfinite(c.reranker_score)
+        ]
+        max_reranker_score = max(raw_reranker_scores) if raw_reranker_scores else None
+
+        gate_enabled = reranker_abstention_threshold is not None
+        is_rejected_by_gate = False
+        if gate_enabled:
+            # Consistent >= acceptance convention on raw cross-encoder logits
+            is_rejected_by_gate = (
+                max_reranker_score is None or max_reranker_score < float(reranker_abstention_threshold)
+            )
+
         if answerable:
             first_rel_rank: int | None = None
             first_rel_score: float | None = None
 
-            for rank_idx, chunk in enumerate(ranked_candidates, start=1):
-                if is_chunk_relevant(chunk, case):
-                    first_rel_rank = rank_idx
-                    first_rel_score = chunk.score
-                    break
+            if not is_rejected_by_gate:
+                for rank_idx, chunk in enumerate(ranked_candidates, start=1):
+                    if is_chunk_relevant(chunk, case):
+                        first_rel_rank = rank_idx
+                        first_rel_score = chunk.score
+                        break
 
             hit_1 = first_rel_rank is not None and first_rel_rank <= 1
             hit_3 = first_rel_rank is not None and first_rel_rank <= 3
             hit_5 = first_rel_rank is not None and first_rel_rank <= 5
             rr = 1.0 / first_rel_rank if first_rel_rank is not None else 0.0
+
+            is_false_rejection = is_rejected_by_gate if gate_enabled else False
 
             return RetrievalCaseEvaluation(
                 case_id=case_id,
@@ -326,6 +382,10 @@ class RetrievalEvaluator:
                 first_relevant_rank=first_rel_rank,
                 first_relevant_score=first_rel_score,
                 max_candidate_score=max_candidate_score,
+                max_reranker_score=max_reranker_score,
+                reranker_abstention_threshold=reranker_abstention_threshold,
+                is_rejected_by_gate=is_rejected_by_gate if gate_enabled else None,
+                is_false_rejection=is_false_rejection,
                 hit_at_1=hit_1,
                 hit_at_3=hit_3,
                 hit_at_5=hit_5,
@@ -336,8 +396,17 @@ class RetrievalEvaluator:
             )
         else:
             # Unanswerable case
-            is_false_accept = (max_candidate_score is not None) and (max_candidate_score >= tau)
-            is_correct_reject = not is_false_accept
+            if gate_enabled:
+                # Fused scores must NEVER be used for answerability decisions.
+                # Threshold comparisons use consistent >= acceptance convention on raw cross-encoder logits.
+                is_false_accept = (
+                    max_reranker_score is not None
+                    and max_reranker_score >= float(reranker_abstention_threshold)
+                )
+                is_correct_reject = not is_false_accept
+            else:
+                is_false_accept = (max_candidate_score is not None) and (max_candidate_score >= tau)
+                is_correct_reject = not is_false_accept
 
             return RetrievalCaseEvaluation(
                 case_id=case_id,
@@ -349,6 +418,10 @@ class RetrievalEvaluator:
                 first_relevant_rank=None,
                 first_relevant_score=None,
                 max_candidate_score=max_candidate_score,
+                max_reranker_score=max_reranker_score,
+                reranker_abstention_threshold=reranker_abstention_threshold,
+                is_rejected_by_gate=is_rejected_by_gate if gate_enabled else None,
+                is_false_rejection=None,
                 hit_at_1=False,
                 hit_at_3=False,
                 hit_at_5=False,
@@ -363,6 +436,7 @@ class RetrievalEvaluator:
         cases_with_candidates: Sequence[tuple[EvaluationCase | dict[str, Any], Sequence[RetrievedChunk]]],
         top_k: int | None = None,
         acceptance_threshold: float | None = None,
+        reranker_abstention_threshold: float | None = None,
         dataset_id: str | None = None,
         split: str | None = None,
         sweep_thresholds: Sequence[float] | None = None,
@@ -373,6 +447,7 @@ class RetrievalEvaluator:
             cases_with_candidates: Sequence of (case, candidates) tuples.
             top_k: Candidate limit.
             acceptance_threshold: Acceptance threshold tau for unanswerable query checks.
+            reranker_abstention_threshold: Optional raw cross-encoder logit threshold for Tier 1 coarse rejection.
             dataset_id: Optional dataset identifier.
             split: Optional dataset partition label.
             sweep_thresholds: Optional sequence of thresholds to compute a trade-off sweep.
@@ -392,6 +467,7 @@ class RetrievalEvaluator:
                 candidate_chunks=candidates,
                 top_k=k,
                 acceptance_threshold=tau,
+                reranker_abstention_threshold=reranker_abstention_threshold,
             )
             case_evaluations.append(res)
 
@@ -413,6 +489,9 @@ class RetrievalEvaluator:
         recall_5 = hit_5_count / ans_count if ans_count > 0 else 0.0
         mrr = mrr_sum / ans_count if ans_count > 0 else 0.0
 
+        false_rejection_count = sum(1 for c in answerable_cases if c.is_false_rejection is True)
+        frr = false_rejection_count / ans_count if ans_count > 0 else 0.0
+
         rel_scores = [c.first_relevant_score for c in answerable_cases if c.first_relevant_score is not None]
         avg_first_rel = sum(rel_scores) / len(rel_scores) if rel_scores else None
 
@@ -433,6 +512,8 @@ class RetrievalEvaluator:
             total_cases=total_cases,
             top_k=k,
             acceptance_threshold=tau,
+            reranker_abstention_threshold=reranker_abstention_threshold,
+            coarse_gate_enabled=reranker_abstention_threshold is not None,
             answerable_count=ans_count,
             recall_at_1=recall_1,
             recall_at_3=recall_3,
@@ -441,6 +522,8 @@ class RetrievalEvaluator:
             hit_at_1_count=hit_1_count,
             hit_at_3_count=hit_3_count,
             hit_at_5_count=hit_5_count,
+            false_rejection_count=false_rejection_count,
+            false_rejection_rate=frr,
             avg_first_relevant_score=avg_first_rel,
             avg_answerable_top1_score=avg_ans_top1,
             unanswerable_count=unans_count,
@@ -477,6 +560,11 @@ class RetrievalEvaluator:
         dataset_id: str | None = None,
         split: str | None = None,
         sweep_thresholds: Sequence[float] | None = None,
+        strategy: str | None = None,
+        rerank: bool | None = None,
+        rrf_config: Any | None = None,
+        fusion_alpha: float | None = None,
+        reranker_abstention_threshold: float | None = None,
     ) -> RetrievalEvaluationReport:
         """Execute retrieval queries via a production RetrievalService and evaluate results.
 
@@ -489,6 +577,11 @@ class RetrievalEvaluator:
             dataset_id: Optional dataset ID.
             split: Optional dataset partition.
             sweep_thresholds: Optional list of thresholds for trade-off curve.
+            strategy: Optional retrieval strategy ('dense_only', 'lexical_only', 'hybrid_rrf').
+            rerank: Optional flag to enable cross-encoder reranking.
+            rrf_config: Optional RRF configuration for hybrid retrieval fusion.
+            fusion_alpha: Optional score fusion alpha parameter in [0.0, 1.0].
+            reranker_abstention_threshold: Optional raw cross-encoder logit threshold for Tier 1 coarse rejection.
 
         Returns:
             RetrievalEvaluationReport containing evaluation results.
@@ -498,11 +591,39 @@ class RetrievalEvaluator:
         cases_with_candidates: list[tuple[EvaluationCase | dict[str, Any], Sequence[RetrievedChunk]]] = []
         for case in cases:
             q = case.question if isinstance(case, EvaluationCase) else case["question"]
-            resp = retrieval_service.retrieve(
-                query=q,
-                top_k=k,
-                score_threshold=service_score_threshold,
-            )
+            retrieve_kwargs: dict[str, Any] = {
+                "query": q,
+                "top_k": k,
+                "score_threshold": service_score_threshold,
+            }
+            if strategy is not None:
+                retrieve_kwargs["strategy"] = strategy
+            if rerank is not None:
+                retrieve_kwargs["rerank"] = rerank
+            if rrf_config is not None:
+                retrieve_kwargs["rrf_config"] = rrf_config
+            if fusion_alpha is not None:
+                retrieve_kwargs["fusion_alpha"] = fusion_alpha
+            if reranker_abstention_threshold is not None:
+                retrieve_kwargs["reranker_abstention_threshold"] = reranker_abstention_threshold
+
+            try:
+                resp = retrieval_service.retrieve(**retrieve_kwargs)
+            except TypeError as te:
+                if (
+                    (strategy is None or strategy == "dense_only")
+                    and not rerank
+                    and rrf_config is None
+                    and any(p in str(te) for p in ("strategy", "rerank", "rrf_config", "reranker_abstention_threshold"))
+                ):
+                    resp = retrieval_service.retrieve(
+                        query=q,
+                        top_k=k,
+                        score_threshold=service_score_threshold,
+                    )
+                else:
+                    raise
+
             chunks = resp.results if hasattr(resp, "results") else resp
             cases_with_candidates.append((case, chunks))
 
@@ -510,6 +631,7 @@ class RetrievalEvaluator:
             cases_with_candidates=cases_with_candidates,
             top_k=k,
             acceptance_threshold=acceptance_threshold,
+            reranker_abstention_threshold=reranker_abstention_threshold,
             dataset_id=dataset_id,
             split=split,
             sweep_thresholds=sweep_thresholds,

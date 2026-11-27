@@ -16,7 +16,9 @@ from app.embeddings.exceptions import (
     EmbeddingInferenceError,
 )
 from app.models.chunk import Chunk as ChunkModel
+from app.models.document import Document
 from app.models.embedding import ChunkEmbedding
+from app.models.workspace import DEFAULT_WORKSPACE_ID
 from app.services.exceptions import ChunkPersistenceError
 
 logger = logging.getLogger(__name__)
@@ -113,11 +115,16 @@ class EmbeddingService:
                 f"Provider dimension {dimension} does not match required schema dimension 384."
             )
 
+        doc = self.db.get(Document, doc_uuid)
+        doc_ws_id = getattr(doc, "workspace_id", None) or DEFAULT_WORKSPACE_ID
+
         orm_embeddings: list[ChunkEmbedding] = []
         for chunk, vector in zip(chunks, vectors, strict=True):
+            chunk_ws_id = getattr(chunk, "workspace_id", None) or doc_ws_id
             embedding_record = ChunkEmbedding(
                 chunk_id=chunk.id,
                 document_id=doc_uuid,
+                workspace_id=chunk_ws_id,
                 model_id=model_id,
                 dimension=dimension,
                 embedding=vector,

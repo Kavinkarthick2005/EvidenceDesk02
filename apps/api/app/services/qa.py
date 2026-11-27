@@ -24,6 +24,7 @@ from app.generation.context import ContextBuilder, EvidenceContext
 from app.generation.exceptions import GenerationError
 from app.generation.interface import GenerationProvider, GenerationResult
 from app.generation import get_generation_provider
+from app.models.workspace import DEFAULT_WORKSPACE_ID
 from app.schemas.qa import QACitation, QAResponse
 from app.services.exceptions import InvalidQueryError, RetrievalError
 from app.services.retrieval import RetrievalService
@@ -64,6 +65,12 @@ class QuestionAnsweringService:
         top_k: int = 5,
         document_ids: Sequence[uuid.UUID | str] | None = None,
         score_threshold: float | None = None,
+        strategy: str | None = None,
+        rerank: bool | None = None,
+        rrf_config: Any | None = None,
+        fusion_alpha: float | None = None,
+        reranker_abstention_threshold: float | None = None,
+        workspace_id: uuid.UUID = DEFAULT_WORKSPACE_ID,
     ) -> QAResponse:
         """Process a question by retrieving evidence, generating an answer, and verifying citations.
 
@@ -71,7 +78,12 @@ class QuestionAnsweringService:
             query: Natural language question to answer.
             top_k: Maximum candidate chunks to retrieve.
             document_ids: Optional document UUID filter.
-            score_threshold: Optional cosine similarity score threshold.
+            score_threshold: Optional cosine similarity score threshold (dense_only strategy only).
+            strategy: Optional retrieval strategy ('dense_only', 'lexical_only', 'hybrid_rrf').
+            rerank: Optional flag to enable cross-encoder candidate reranking.
+            rrf_config: Optional RRF configuration override for hybrid rank fusion.
+            fusion_alpha: Optional score fusion alpha parameter in [0.0, 1.0].
+            reranker_abstention_threshold: Optional raw cross-encoder logit threshold for Tier 1 coarse rejection.
 
         Returns:
             QAResponse containing answer text, abstention status, resolved citations,
@@ -95,23 +107,44 @@ class QuestionAnsweringService:
             )
 
         logger.info(
-            "Starting QA orchestration: query_length=%d, top_k=%d, doc_filter_count=%d, score_threshold=%s",
+            "Starting QA orchestration: query_length=%d, top_k=%d, doc_filter_count=%d, score_threshold=%s, strategy=%s, rerank=%s",
             len(stripped_query),
             top_k,
             len(document_ids) if document_ids else 0,
             f"{score_threshold:.4f}" if score_threshold is not None else "None",
+            strategy or "default",
+            rerank if rerank is not None else "default",
         )
 
         # 1. Semantic Retrieval
         retrieval_start = time.perf_counter()
-        retrieval_res = self.retrieval_service.retrieve(
-            query=stripped_query,
-            top_k=top_k,
-            document_ids=document_ids,
-            score_threshold=score_threshold,
-        )
+        retrieval_kwargs: dict[str, Any] = {
+            "query": stripped_query,
+            "top_k": top_k,
+            "document_ids": document_ids,
+            "score_threshold": score_threshold,
+            "workspace_id": workspace_id,
+        }
+        if strategy is not None:
+            retrieval_kwargs["strategy"] = strategy
+        if rerank is not None:
+            retrieval_kwargs["rerank"] = rerank
+        if rrf_config is not None:
+            retrieval_kwargs["rrf_config"] = rrf_config
+        if fusion_alpha is not None:
+            retrieval_kwargs["fusion_alpha"] = fusion_alpha
+        if reranker_abstention_threshold is not None:
+            retrieval_kwargs["reranker_abstention_threshold"] = reranker_abstention_threshold
+        retrieval_res = self.retrieval_service.retrieve(**retrieval_kwargs)
         retrieval_duration = time.perf_counter() - retrieval_start
         chunks = retrieval_res.results
+
+        configured_threshold = (
+            retrieval_res.reranker_abstention_threshold
+            if retrieval_res.reranker_abstention_threshold is not None
+            else reranker_abstention_threshold
+        )
+        gate_enabled = configured_threshold is not None
 
         logger.info(
             "Retrieval completed in %.3fs: candidate_chunks=%d, retrieval_model=%s",
@@ -120,15 +153,41 @@ class QuestionAnsweringService:
             retrieval_res.model_id,
         )
 
-        # 2. Honest Abstention on Zero Evidence
-        # If no chunks were retrieved, do not invoke the generator; return honest abstention immediately.
+        # 2. Honest Abstention on Zero Evidence or Tier 1 Coarse Gate Rejection
+        # If coarse gate rejected or no chunks were retrieved, do not invoke the generator; return honest abstention.
         if not chunks:
+            if getattr(retrieval_res, "is_rejected_by_gate", False):
+                logger.info(
+                    "Candidate pool rejected by Tier 1 retrieval coarse gate: threshold=%s, max_score=%s",
+                    configured_threshold,
+                    getattr(retrieval_res, "max_reranker_score", None),
+                )
+                return QAResponse(
+                    query=stripped_query,
+                    answer="I cannot answer this question because no supporting evidence was found.",
+                    is_abstained=True,
+                    abstention_reason="insufficient_evidence",
+                    abstention_tier="tier_1_retrieval_gate",
+                    has_citations=False,
+                    is_valid_citations=True,
+                    citations=[],
+                    unknown_citations=[],
+                    malformed_citations=[],
+                    unsupported_citations=[],
+                    retrieved_count=0,
+                    model_id=self.generation_provider.model_id,
+                    retrieval_model_id=retrieval_res.model_id,
+                    reranker_abstention_threshold=configured_threshold,
+                    coarse_gate_enabled=gate_enabled,
+                )
+
             logger.info("Zero candidate chunks retrieved. Returning honest abstention without calling generator.")
             return QAResponse(
                 query=stripped_query,
                 answer="I cannot answer this question because no supporting evidence was found.",
                 is_abstained=True,
                 abstention_reason="no_evidence_found",
+                abstention_tier="tier_1_retrieval_gate",
                 has_citations=False,
                 is_valid_citations=True,
                 citations=[],
@@ -138,6 +197,8 @@ class QuestionAnsweringService:
                 retrieved_count=0,
                 model_id=self.generation_provider.model_id,
                 retrieval_model_id=retrieval_res.model_id,
+                reranker_abstention_threshold=configured_threshold,
+                coarse_gate_enabled=gate_enabled,
             )
 
         # 3. Context Construction
@@ -174,6 +235,7 @@ class QuestionAnsweringService:
                 answer=gen_result.answer,
                 is_abstained=True,
                 abstention_reason=gen_result.abstention_reason,
+                abstention_tier="tier_2_generator_gate",
                 has_citations=False,
                 is_valid_citations=True,
                 citations=[],
@@ -183,6 +245,8 @@ class QuestionAnsweringService:
                 retrieved_count=len(chunks),
                 model_id=gen_result.model_id,
                 retrieval_model_id=retrieval_res.model_id,
+                reranker_abstention_threshold=configured_threshold,
+                coarse_gate_enabled=gate_enabled,
             )
 
         # 6. Citation Validation
@@ -213,6 +277,7 @@ class QuestionAnsweringService:
                 ),
                 is_abstained=True,
                 abstention_reason="citation_validation_failed",
+                abstention_tier="tier_3_grounding_gate",
                 has_citations=val_result.has_citations,
                 is_valid_citations=False,
                 citations=[],
@@ -222,6 +287,8 @@ class QuestionAnsweringService:
                 retrieved_count=len(chunks),
                 model_id=gen_result.model_id,
                 retrieval_model_id=retrieval_res.model_id,
+                reranker_abstention_threshold=configured_threshold,
+                coarse_gate_enabled=gate_enabled,
             )
 
         # 8. Reject Non-Abstained Responses Lacking Citations
@@ -232,6 +299,7 @@ class QuestionAnsweringService:
                 answer="I cannot answer this question because the generated response did not cite supporting evidence.",
                 is_abstained=True,
                 abstention_reason="missing_citations",
+                abstention_tier="tier_3_grounding_gate",
                 has_citations=False,
                 is_valid_citations=True,
                 citations=[],
@@ -241,6 +309,8 @@ class QuestionAnsweringService:
                 retrieved_count=len(chunks),
                 model_id=gen_result.model_id,
                 retrieval_model_id=retrieval_res.model_id,
+                reranker_abstention_threshold=configured_threshold,
+                coarse_gate_enabled=gate_enabled,
             )
 
         # 8.5 Reject Answers Containing Any Unsupported Citations (Grounding Check)
@@ -255,6 +325,7 @@ class QuestionAnsweringService:
                 answer="I cannot provide an authoritative answer because the generated claims are not supported by the cited passages.",
                 is_abstained=True,
                 abstention_reason="unsupported_citations",
+                abstention_tier="tier_3_grounding_gate",
                 has_citations=True,
                 is_valid_citations=True,
                 citations=[],
@@ -264,6 +335,8 @@ class QuestionAnsweringService:
                 retrieved_count=len(chunks),
                 model_id=gen_result.model_id,
                 retrieval_model_id=retrieval_res.model_id,
+                reranker_abstention_threshold=configured_threshold,
+                coarse_gate_enabled=gate_enabled,
             )
 
         # 9. Deliver Verified, Grounded Answer
@@ -289,6 +362,7 @@ class QuestionAnsweringService:
             answer=gen_result.answer,
             is_abstained=False,
             abstention_reason=None,
+            abstention_tier=None,
             has_citations=True,
             is_valid_citations=True,
             citations=resolved_citations,
@@ -298,4 +372,6 @@ class QuestionAnsweringService:
             retrieved_count=len(chunks),
             model_id=gen_result.model_id,
             retrieval_model_id=retrieval_res.model_id,
+            reranker_abstention_threshold=configured_threshold,
+            coarse_gate_enabled=gate_enabled,
         )

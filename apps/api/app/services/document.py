@@ -24,11 +24,15 @@ import uuid
 
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
+import sqlalchemy as sa
 
+from app.auth.schemas import SecurityContext
 from app.core.config import Settings, get_settings
 from app.models.document import Document, DocumentStatus
+from app.models.workspace import DEFAULT_WORKSPACE_ID
 from app.services.exceptions import (
     DocumentNotFoundError,
+    DocumentPermissionDeniedError,
     DocumentPersistenceError,
     DocumentSizeLimitError,
     DocumentStorageError,
@@ -143,6 +147,8 @@ class DocumentService:
         content: bytes,
         original_filename: str,
         content_type: str,
+        workspace_id: uuid.UUID = DEFAULT_WORKSPACE_ID,
+        created_by_user_id: uuid.UUID | None = None,
     ) -> Document:
         """Validate, store, and record a new document.
 
@@ -223,6 +229,8 @@ class DocumentService:
         doc_id = uuid.uuid4()
         document = Document(
             id=doc_id,
+            workspace_id=workspace_id,
+            created_by_user_id=created_by_user_id,
             original_filename=cleaned_filename,
             content_type=normalized_mime,
             size_bytes=size_bytes,
@@ -313,17 +321,22 @@ class DocumentService:
                 f"Database persistence failed during commit: {commit_err}"
             ) from commit_err
 
-    def get_document(self, document_id: uuid.UUID) -> Document:
-        """Retrieve a document database record by its UUID.
+    def get_document(
+        self,
+        document_id: uuid.UUID,
+        workspace_id: uuid.UUID | None = None,
+    ) -> Document:
+        """Retrieve a document database record by its UUID, optionally scoped to a workspace.
 
         Args:
             document_id: UUID of the document.
+            workspace_id: Optional workspace UUID to strictly scope retrieval.
 
         Returns:
             The Document ORM instance.
 
         Raises:
-            DocumentNotFoundError: If the document record does not exist.
+            DocumentNotFoundError: If the document record does not exist in the specified scope.
         """
         if not isinstance(document_id, uuid.UUID):
             try:
@@ -331,16 +344,58 @@ class DocumentService:
             except (ValueError, TypeError) as err:
                 raise DocumentNotFoundError(f"Invalid document UUID: '{document_id}'") from err
 
-        document = self.db.get(Document, document_id)
+        if workspace_id is not None:
+            stmt = sa.select(Document).where(
+                Document.id == document_id,
+                Document.workspace_id == workspace_id,
+            )
+            document = self.db.execute(stmt).scalar_one_or_none()
+        else:
+            document = self.db.get(Document, document_id)
+
         if document is None:
             raise DocumentNotFoundError(f"Document with ID '{document_id}' not found.")
         return document
 
-    def read_document_content(self, document_id: uuid.UUID) -> bytes:
+    def list_documents(
+        self,
+        workspace_id: uuid.UUID,
+        status: DocumentStatus | None = None,
+        skip: int = 0,
+        limit: int = 50,
+    ) -> tuple[list[Document], int]:
+        """List documents scoped strictly to a specific workspace.
+
+        Args:
+            workspace_id: UUID of the owning workspace.
+            status: Optional lifecycle status filter.
+            skip: Offset pagination count.
+            limit: Maximum items to return.
+
+        Returns:
+            Tuple of (list of Document records, total count).
+        """
+        stmt = sa.select(Document).where(Document.workspace_id == workspace_id)
+        if status is not None:
+            stmt = stmt.where(Document.status == status)
+
+        count_stmt = sa.select(sa.func.count()).select_from(stmt.subquery())
+        total = self.db.scalar(count_stmt) or 0
+
+        stmt = stmt.order_by(Document.created_at.desc()).offset(skip).limit(limit)
+        items = list(self.db.scalars(stmt).all())
+        return items, total
+
+    def read_document_content(
+        self,
+        document_id: uuid.UUID,
+        workspace_id: uuid.UUID | None = None,
+    ) -> bytes:
         """Retrieve the raw stored file bytes for a document by its ID.
 
         Args:
             document_id: UUID of the document.
+            workspace_id: Optional workspace UUID filter.
 
         Returns:
             The raw byte content of the document.
@@ -349,7 +404,7 @@ class DocumentService:
             DocumentNotFoundError: If the document or underlying file is missing.
             DocumentStorageError: If reading the file fails.
         """
-        document = self.get_document(document_id)
+        document = self.get_document(document_id, workspace_id=workspace_id)
 
         try:
             return self.storage.read(document.storage_key)
@@ -362,7 +417,12 @@ class DocumentService:
                 f"Failed to read file for document '{document_id}': {err}"
             ) from err
 
-    def delete_document(self, document_id: uuid.UUID) -> None:
+    def delete_document(
+        self,
+        document_id: uuid.UUID,
+        workspace_id: uuid.UUID | None = None,
+        ctx: SecurityContext | None = None,
+    ) -> None:
         """Delete a document record from the database and unlink its underlying file.
 
         Consistency Strategy & Orphan-File Risk:
@@ -376,10 +436,6 @@ class DocumentService:
             If a caller retries delete_document, it will receive DocumentNotFoundError
             because the database record was already committed as deleted.
 
-            This represents the smallest safe strategy for Milestone 4B: catalog truth
-            is preserved without introducing background workers or distributed state machines.
-            The error is logged with the storage key for administrative/reconciliation auditing.
-
         Transaction Ownership:
             This method manages the transaction of the provided database session.
             It calls `commit()` on success and `rollback()` on failure. Callers must
@@ -387,13 +443,25 @@ class DocumentService:
 
         Args:
             document_id: UUID of the document to delete.
+            workspace_id: Optional workspace UUID for scoping.
+            ctx: Optional SecurityContext to enforce ownership-based deletion rules.
 
         Raises:
-            DocumentNotFoundError: If the document does not exist.
+            DocumentNotFoundError: If the document does not exist in scope.
+            DocumentPermissionDeniedError: If the caller does not have permission to delete.
             DocumentPersistenceError: If deleting the database record fails.
             DocumentStorageError: If removing the file from storage fails.
         """
-        document = self.get_document(document_id)
+        effective_ws_id = ctx.workspace_id if ctx is not None else workspace_id
+        document = self.get_document(document_id, workspace_id=effective_ws_id)
+
+        if ctx is not None:
+            if not ctx.can_delete_document(document.created_by_user_id):
+                raise DocumentPermissionDeniedError(
+                    f"User '{ctx.user_id}' with role '{ctx.role}' does not have permission to delete "
+                    f"document '{document_id}' created by '{document.created_by_user_id}'."
+                )
+
         storage_key = document.storage_key
 
         # 1. Delete database record first

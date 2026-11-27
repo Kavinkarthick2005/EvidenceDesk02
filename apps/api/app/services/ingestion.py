@@ -13,10 +13,12 @@ Coordinates the end-to-end ingestion lifecycle for documents:
 """
 
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any
 import uuid
 
+import sqlalchemy as sa
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -35,11 +37,13 @@ from app.services.embedding import EmbeddingService
 from app.services.exceptions import (
     ChunkPersistenceError,
     ChunkValidationError,
+    DocumentBusyError,
     DocumentNotFoundError,
     EmptyChunkSetError,
     IngestionChunkingError,
     IngestionExtractionError,
     IngestionPersistenceError,
+    StaleJobRecoveryError,
 )
 from app.storage import get_storage_service
 from app.storage.exceptions import StorageError, StorageFileNotFoundError
@@ -106,6 +110,7 @@ class IngestionService:
         document: Document,
         status: DocumentStatus,
         swallow_errors: bool = False,
+        expected_updated_at: datetime | None = None,
     ) -> None:
         """Safely transition document lifecycle status in the database.
 
@@ -115,10 +120,56 @@ class IngestionService:
             swallow_errors: If True, logs database errors without raising. Used during
                 error-handling paths (marking FAILED/restoring READY) to avoid masking the primary exception.
                 If False (default), raises IngestionPersistenceError on commit failure.
+            expected_updated_at: Optional timestamp fence for CAS ownership verification.
+                If provided, verifies that updated_at matches expected_updated_at to prevent
+                an expired worker from overwriting a newer worker's lease.
 
         Raises:
-            IngestionPersistenceError: If database commit fails and swallow_errors is False.
+            IngestionPersistenceError: If database commit fails or lease was superseded.
         """
+        is_pg = bool(self.db.bind and self.db.bind.dialect.name == "postgresql")
+        if is_pg and expected_updated_at is not None:
+            try:
+                stmt = (
+                    sa.update(Document)
+                    .where(
+                        Document.id == document.id,
+                        Document.updated_at == expected_updated_at,
+                    )
+                    .values(
+                        status=status,
+                        updated_at=sa.func.now(),
+                    )
+                    .returning(Document.id)
+                )
+                res = self.db.execute(stmt).scalar_one_or_none()
+                if res is None:
+                    raise IngestionPersistenceError(
+                        f"Worker lease expired or superseded for document '{document.id}'. "
+                        f"Final status transition to '{status.value}' aborted to prevent overwriting active lease."
+                    )
+                self.db.commit()
+                self.db.refresh(document)
+                return
+            except OperationalError as conn_err:
+                self.db.rollback()
+                logger.error(
+                    "Database commit failed with ambiguous operational error while setting document '%s' to %s: %s",
+                    document.id, status.value, conn_err,
+                )
+                if not swallow_errors:
+                    raise IngestionPersistenceError(f"Database operational error: {conn_err}") from conn_err
+            except IngestionPersistenceError:
+                self.db.rollback()
+                if not swallow_errors:
+                    raise
+            except Exception as err:
+                self.db.rollback()
+                logger.error("Failed to transition document '%s' to %s status: %s", document.id, status.value, err)
+                if not swallow_errors:
+                    raise IngestionPersistenceError(f"Failed to transition document '{document.id}': {err}") from err
+            return
+
         try:
             document.status = status
             self.db.commit()
@@ -161,6 +212,7 @@ class IngestionService:
         document: Document,
         initial_status: DocumentStatus,
         original_err: Exception,
+        expected_updated_at: datetime | None = None,
     ) -> None:
         """Safely restore or transition document status after an ingestion failure.
 
@@ -170,12 +222,46 @@ class IngestionService:
         - If initial_status was not READY (first-time ingestion or retrying a FAILED document):
           Transition document status to FAILED.
         - Catches and logs any secondary commit errors without masking the primary exception.
+        - If expected_updated_at is supplied, checks that the worker lease was not superseded.
         """
         target_status = DocumentStatus.READY if initial_status == DocumentStatus.READY else DocumentStatus.FAILED
         try:
             self.db.rollback()
         except Exception:
             pass
+
+        is_pg = bool(self.db.bind and self.db.bind.dialect.name == "postgresql")
+        if is_pg and expected_updated_at is not None:
+            try:
+                stmt = (
+                    sa.update(Document)
+                    .where(
+                        Document.id == document.id,
+                        Document.updated_at == expected_updated_at,
+                    )
+                    .values(
+                        status=target_status,
+                        updated_at=sa.func.now(),
+                    )
+                    .returning(Document.id)
+                )
+                self.db.execute(stmt)
+                self.db.commit()
+                self.db.refresh(document)
+                return
+            except Exception as secondary_err:
+                try:
+                    self.db.rollback()
+                except Exception:
+                    pass
+                logger.error(
+                    "Failed to record target status '%s' for document '%s' after primary failure (%s): %s",
+                    target_status.value,
+                    document.id,
+                    original_err,
+                    secondary_err,
+                )
+                return
 
         try:
             document.status = target_status
@@ -194,11 +280,147 @@ class IngestionService:
                 secondary_err,
             )
 
+    def claim_document_for_processing(
+        self,
+        document_id: uuid.UUID | str,
+        lease_timeout_seconds: float = 600.0,
+        force: bool = False,
+    ) -> Document:
+        """Atomically claim a document for processing with lease timeout protection.
+
+        Uses conditional SQL UPDATE to prevent duplicate processing claims:
+        - If document is in UPLOADED or FAILED status: claim is granted.
+        - If document is in PROCESSING status and updated_at < now() - lease_timeout:
+          prior lease has expired (stale job); claim is granted.
+        - If document is in READY status: claim is granted if force=True (reprocessing).
+        - If document is in PROCESSING status and lease is active:
+          raises DocumentBusyError.
+
+        Returns:
+            The claimed Document instance with status set to PROCESSING.
+
+        Raises:
+            DocumentNotFoundError: If the document UUID does not exist.
+            DocumentBusyError: If the document is currently claimed by another active worker.
+        """
+        doc_uuid = self._normalize_uuid(document_id)
+        document = self.db.get(Document, doc_uuid)
+        if document is None:
+            raise DocumentNotFoundError(f"Document with ID '{doc_uuid}' not found.")
+
+        now_utc = datetime.now(timezone.utc)
+        lease_cutoff = now_utc - timedelta(seconds=lease_timeout_seconds)
+
+        if document.status == DocumentStatus.PROCESSING:
+            doc_updated = document.updated_at
+            if doc_updated is not None:
+                if doc_updated.tzinfo is None:
+                    doc_updated = doc_updated.replace(tzinfo=timezone.utc)
+                if doc_updated >= lease_cutoff and not force:
+                    raise DocumentBusyError(
+                        f"Document '{doc_uuid}' is currently being processed by another worker (lease active)."
+                    )
+
+        allowed_statuses = ["uploaded", "failed"]
+        if force or document.status == DocumentStatus.READY:
+            allowed_statuses.append("ready")
+
+        stmt = (
+            sa.update(Document)
+            .where(
+                Document.id == doc_uuid,
+                sa.or_(
+                    Document.status.in_(allowed_statuses),
+                    sa.and_(
+                        Document.status == DocumentStatus.PROCESSING,
+                        Document.updated_at < lease_cutoff,
+                    ),
+                ),
+            )
+            .values(
+                status=DocumentStatus.PROCESSING,
+                updated_at=sa.func.now(),
+            )
+            .returning(Document.id)
+        )
+        try:
+            claimed_id = self.db.execute(stmt).scalar_one_or_none()
+            if claimed_id is None:
+                self.db.refresh(document)
+                if document.status == DocumentStatus.PROCESSING and not force:
+                    raise DocumentBusyError(
+                        f"Document '{doc_uuid}' is currently being processed by another worker."
+                    )
+                elif document.status == DocumentStatus.READY and not force:
+                    raise DocumentBusyError(
+                        f"Document '{doc_uuid}' is already in 'ready' status. Set force=True to reprocess."
+                    )
+                else:
+                    raise DocumentBusyError(
+                        f"Document '{doc_uuid}' cannot be claimed for processing in status '{document.status}'."
+                    )
+            self._mark_status(document, DocumentStatus.PROCESSING)
+            return document
+        except (DocumentBusyError, IngestionPersistenceError):
+            raise
+        except Exception as err:
+            self.db.rollback()
+            raise IngestionPersistenceError(f"Unexpected error while claiming document '{doc_uuid}': {err}") from err
+
+    def recover_stale_jobs(
+        self,
+        lease_timeout_seconds: float = 600.0,
+        target_status: DocumentStatus = DocumentStatus.FAILED,
+        workspace_id: uuid.UUID | None = None,
+    ) -> list[uuid.UUID]:
+        """Safely find and recover stale jobs where processing leases have expired.
+
+        Guarantees that active jobs (whose lease is still within timeout) are NEVER
+        overwritten. Only jobs whose updated_at timestamp is older than lease_cutoff
+        are transitioned to target_status.
+
+        Returns:
+            List of recovered document UUIDs.
+        """
+        now_utc = datetime.now(timezone.utc)
+        lease_cutoff = now_utc - timedelta(seconds=lease_timeout_seconds)
+
+        stmt = (
+            sa.update(Document)
+            .where(
+                Document.status == DocumentStatus.PROCESSING,
+                Document.updated_at < lease_cutoff,
+            )
+            .values(
+                status=target_status,
+                updated_at=sa.func.now(),
+            )
+            .returning(Document.id)
+        )
+        if workspace_id is not None:
+            stmt = stmt.where(Document.workspace_id == workspace_id)
+        try:
+            recovered_ids = list(self.db.execute(stmt).scalars().all())
+            if recovered_ids:
+                self.db.commit()
+                logger.warning(
+                    "Recovered %d stale processing jobs older than %ss: %s",
+                    len(recovered_ids),
+                    lease_timeout_seconds,
+                    recovered_ids,
+                )
+            return recovered_ids
+        except Exception as err:
+            self.db.rollback()
+            logger.error("Failed to recover stale jobs: %s", err)
+            raise StaleJobRecoveryError(f"Failed to recover stale jobs: {err}") from err
+
     def ingest_document(
         self,
         document_id: uuid.UUID | str,
         content: bytes | None = None,
         config: ChunkingConfig | None = None,
+        lease_timeout_seconds: float = 600.0,
     ) -> IngestionResult:
         """Run the end-to-end extraction, chunking, embedding, and coordinated persistence pipeline.
 
@@ -206,12 +428,14 @@ class IngestionService:
             document_id: Target Document UUID.
             content: Optional raw document bytes. If omitted, bytes are read from storage.
             config: Optional ChunkingConfig override for token limits and overlap.
+            lease_timeout_seconds: Timeout for active processing leases (default 600s).
 
         Returns:
             IngestionResult containing document ID, final status, chunk count, and persisted chunks/embeddings.
 
         Raises:
             DocumentNotFoundError: If the document or its storage file does not exist.
+            DocumentBusyError: If the document is currently claimed by another active worker.
             IngestionExtractionError: If text or structure extraction fails.
             IngestionChunkingError: If partitioning into chunks fails.
             IngestionPersistenceError: If database persistence or embedding generation fails.
@@ -221,30 +445,49 @@ class IngestionService:
         if document is None:
             raise DocumentNotFoundError(f"Document with ID '{doc_uuid}' not found.")
 
+        # Check if already PROCESSING with active lease to prevent concurrent worker execution
+        if document.status == DocumentStatus.PROCESSING:
+            now_utc = datetime.now(timezone.utc)
+            lease_cutoff = now_utc - timedelta(seconds=lease_timeout_seconds)
+            doc_updated = document.updated_at
+            if doc_updated is not None:
+                if doc_updated.tzinfo is None:
+                    doc_updated = doc_updated.replace(tzinfo=timezone.utc)
+                if doc_updated >= lease_cutoff:
+                    raise DocumentBusyError(
+                        f"Document '{doc_uuid}' is currently being processed by another worker (lease active)."
+                    )
+
         # Record initial status before transitioning to PROCESSING for failure recovery semantics
         initial_status = document.status
 
-        # 1. Transition to PROCESSING state
-        self._mark_status(document, DocumentStatus.PROCESSING)
+        # 1. Atomically claim document for processing with lease protection
+        claimed_doc = self.claim_document_for_processing(
+            doc_uuid,
+            lease_timeout_seconds=lease_timeout_seconds,
+            force=(initial_status == DocumentStatus.READY),
+        )
+        claim_timestamp = claimed_doc.updated_at
+        document = claimed_doc
 
         # 2. Resolve content bytes (from parameter or storage)
         if content is None:
             try:
                 content = self.storage.read(document.storage_key)
             except StorageFileNotFoundError as err:
-                self._handle_failure(document, initial_status, err)
+                self._handle_failure(document, initial_status, err, expected_updated_at=claim_timestamp)
                 raise DocumentNotFoundError(
                     f"Underlying storage file for document '{doc_uuid}' was not found: {err}"
                 ) from err
             except StorageError as err:
-                self._handle_failure(document, initial_status, err)
+                self._handle_failure(document, initial_status, err, expected_updated_at=claim_timestamp)
                 raise IngestionExtractionError(
                     f"Failed to read stored file content for document '{doc_uuid}': {err}"
                 ) from err
 
         if not isinstance(content, (bytes, bytearray)) or len(content) == 0:
             empty_err = IngestionExtractionError(f"Document content for '{doc_uuid}' is empty (0 bytes) or invalid.")
-            self._handle_failure(document, initial_status, empty_err)
+            self._handle_failure(document, initial_status, empty_err, expected_updated_at=claim_timestamp)
             raise empty_err
 
         # 3. Extraction phase
@@ -255,12 +498,12 @@ class IngestionService:
                 filename=document.original_filename,
             )
         except ExtractionError as err:
-            self._handle_failure(document, initial_status, err)
+            self._handle_failure(document, initial_status, err, expected_updated_at=claim_timestamp)
             raise IngestionExtractionError(
                 f"Extraction failed for document '{doc_uuid}': {err}"
             ) from err
         except Exception as err:
-            self._handle_failure(document, initial_status, err)
+            self._handle_failure(document, initial_status, err, expected_updated_at=claim_timestamp)
             raise IngestionExtractionError(
                 f"Unexpected extraction failure for document '{doc_uuid}': {err}"
             ) from err
@@ -273,12 +516,12 @@ class IngestionService:
                 config=config,
             )
         except ChunkingError as err:
-            self._handle_failure(document, initial_status, err)
+            self._handle_failure(document, initial_status, err, expected_updated_at=claim_timestamp)
             raise IngestionChunkingError(
                 f"Chunking failed for document '{doc_uuid}': {err}"
             ) from err
         except Exception as err:
-            self._handle_failure(document, initial_status, err)
+            self._handle_failure(document, initial_status, err, expected_updated_at=claim_timestamp)
             raise IngestionChunkingError(
                 f"Unexpected chunking failure for document '{doc_uuid}': {err}"
             ) from err
@@ -288,12 +531,12 @@ class IngestionService:
             chunk_texts = [c.text for c in chunking_result.chunks]
             embedding_vectors = self.embedding_service.generate_embeddings(chunk_texts)
         except EmbeddingError as err:
-            self._handle_failure(document, initial_status, err)
+            self._handle_failure(document, initial_status, err, expected_updated_at=claim_timestamp)
             raise IngestionPersistenceError(
                 f"Embedding generation failed for document '{doc_uuid}': {err}"
             ) from err
         except Exception as err:
-            self._handle_failure(document, initial_status, err)
+            self._handle_failure(document, initial_status, err, expected_updated_at=claim_timestamp)
             raise IngestionPersistenceError(
                 f"Unexpected embedding inference failure for document '{doc_uuid}': {err}"
             ) from err
@@ -312,17 +555,17 @@ class IngestionService:
                 vectors=embedding_vectors,
                 commit=False,
             )
-            self._mark_status(document, DocumentStatus.READY)
+            self._mark_status(document, DocumentStatus.READY, expected_updated_at=claim_timestamp)
         except IngestionPersistenceError:
             # Pre-formatted commit failure with ambiguous outcome from _mark_status
             raise
         except (ChunkValidationError, ChunkPersistenceError, EmptyChunkSetError) as err:
-            self._handle_failure(document, initial_status, err)
+            self._handle_failure(document, initial_status, err, expected_updated_at=claim_timestamp)
             raise IngestionPersistenceError(
                 f"Persistence failed for document '{doc_uuid}': {err}"
             ) from err
         except Exception as err:
-            self._handle_failure(document, initial_status, err)
+            self._handle_failure(document, initial_status, err, expected_updated_at=claim_timestamp)
             raise IngestionPersistenceError(
                 f"Unexpected persistence failure for document '{doc_uuid}': {err}"
             ) from err

@@ -367,6 +367,7 @@ def test_contradictory_evidence_offline_contract_verification() -> None:
     assert "contradictory" in response.answer.lower()
 
 
+@pytest.mark.ollama_live
 def test_contradictory_evidence_live_ollama_evaluation() -> None:
     """Bounded live evaluation of Ollama qwen3:4b under contradictory numeric evidence.
 
@@ -870,6 +871,7 @@ def test_adversarial_wholly_grounded_answer_returned_normally() -> None:
     assert "conference takes place in October" in response.answer
 
 
+@pytest.mark.ollama_live
 def test_adversarial_collateral_injection_live_ollama() -> None:
     """Bounded live evaluation of Ollama qwen3:4b under collateral prompt injection.
 

@@ -5,8 +5,10 @@ ground-truth evidence references, reference claims, negative constraints,
 and split partitioning (development vs. held-out test).
 """
 
+from datetime import datetime
 from typing import Any, Literal
 import re
+import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -240,3 +242,32 @@ class EvaluationDataset(BaseModel):
                 )
 
         return self
+
+
+class EvaluationRunListItem(BaseModel):
+    """Summary item representing a persisted evaluation run in listing endpoints."""
+
+    model_config = ConfigDict(frozen=True)
+
+    run_id: uuid.UUID = Field(description="Unique UUID identifying the evaluation run.")
+    dataset_id: str = Field(description="Identifier of the evaluated dataset.")
+    dataset_version: str | None = Field(default=None, description="Dataset semantic version.")
+    split: str = Field(description="Evaluated partition ('dev', 'test', 'full').")
+    mode: str = Field(description="Evaluation mode ('retrieval_only', 'direct_generation', 'end_to_end_qa', 'full').")
+    status: str = Field(description="Run execution status ('completed', 'failed').")
+    created_at: datetime = Field(description="Timestamp when the run was persisted.")
+    duration_seconds: float = Field(description="Execution wall-clock time in seconds.")
+    summary: dict[str, Any] = Field(description="High-level metrics summary snapshot.")
+    provider_info: dict[str, Any] = Field(description="Active model provider configuration and live status.")
+    error_message: str | None = Field(default=None, description="Failure diagnostic message if status is failed.")
+
+
+class EvaluationRunListResponse(BaseModel):
+    """Paginated list response of persisted evaluation runs."""
+
+    model_config = ConfigDict(frozen=True)
+
+    items: list[EvaluationRunListItem] = Field(description="List of evaluation run summaries.")
+    total: int = Field(description="Total count of matching evaluation runs.")
+    skip: int = Field(description="Pagination offset.")
+    limit: int = Field(description="Pagination limit.")

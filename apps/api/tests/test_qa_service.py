@@ -2,7 +2,7 @@
 
 import logging
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 import uuid
 
 import pytest
@@ -271,6 +271,7 @@ def test_qa_service_passthrough_parameters() -> None:
         top_k=7,
         document_ids=doc_ids,
         score_threshold=0.85,
+        workspace_id=ANY,
     )
 
 
@@ -345,7 +346,7 @@ def test_qa_service_safe_logging(caplog: pytest.LogCaptureFixture) -> None:
         generation_provider=DeterministicMockGenerator(),
     )
 
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.INFO, logger="app.services.qa"):
         qa_service.answer_question(query=secret_query)
 
     log_output = caplog.text

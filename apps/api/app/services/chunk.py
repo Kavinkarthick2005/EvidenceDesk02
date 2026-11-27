@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 from app.chunking.models import Chunk as DomainChunk, ChunkingResult
 from app.models.chunk import Chunk as ChunkModel
 from app.models.document import Document
+from app.models.workspace import DEFAULT_WORKSPACE_ID
 from app.services.exceptions import (
     ChunkPersistenceError,
     ChunkValidationError,
@@ -276,7 +277,7 @@ class ChunkPersistenceService:
             ChunkPersistenceError: If database persistence or commit fails.
         """
         doc_uuid = self._normalize_uuid(document_id)
-        self._ensure_document_exists(doc_uuid)
+        doc = self._ensure_document_exists(doc_uuid)
 
         chunk_list = self._extract_chunk_list(chunks)
 
@@ -327,10 +328,12 @@ class ChunkPersistenceService:
                 self.db.execute(sa.delete(ChunkModel).where(ChunkModel.document_id == doc_uuid))
 
             orm_chunks: list[ChunkModel] = []
+            doc_workspace_id = getattr(doc, "workspace_id", None) or DEFAULT_WORKSPACE_ID
             for item in validated_chunks:
                 chunk_record = ChunkModel(
                     id=item["id"],
                     document_id=item["document_id"],
+                    workspace_id=doc_workspace_id,
                     chunk_index=item["chunk_index"],
                     text=item["text"],
                     token_count=item["token_count"],
@@ -429,7 +432,7 @@ class ChunkPersistenceService:
             DocumentNotFoundError: If the document does not exist.
         """
         doc_uuid = self._normalize_uuid(document_id)
-        self._ensure_document_exists(doc_uuid)
+        doc = self._ensure_document_exists(doc_uuid)
 
         statement = (
             sa.select(ChunkModel)
@@ -451,7 +454,7 @@ class ChunkPersistenceService:
             DocumentNotFoundError: If the document does not exist.
         """
         doc_uuid = self._normalize_uuid(document_id)
-        self._ensure_document_exists(doc_uuid)
+        doc = self._ensure_document_exists(doc_uuid)
 
         statement = (
             sa.select(sa.func.count())
@@ -474,7 +477,7 @@ class ChunkPersistenceService:
             ChunkPersistenceError: If database delete/commit fails.
         """
         doc_uuid = self._normalize_uuid(document_id)
-        self._ensure_document_exists(doc_uuid)
+        doc = self._ensure_document_exists(doc_uuid)
 
         try:
             result = self.db.execute(

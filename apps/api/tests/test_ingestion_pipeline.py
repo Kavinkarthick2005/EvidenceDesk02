@@ -616,9 +616,9 @@ def test_successful_ingestion_commits_ready_only_after_chunks_persisted(
 
     original_mark = ingestion_service._mark_status
 
-    def mark_spy(document, status, swallow_errors=False):  # type: ignore[no-untyped-def]
+    def mark_spy(document, status, swallow_errors=False, *args, **kwargs):  # type: ignore[no-untyped-def]
         events.append(f"mark_{status.value}")
-        return original_mark(document, status, swallow_errors=swallow_errors)
+        return original_mark(document, status, swallow_errors=swallow_errors, *args, **kwargs)
 
     with patch.object(ingestion_service.chunk_persistence, "store_chunks", side_effect=store_spy):
         with patch.object(ingestion_service, "_mark_status", side_effect=mark_spy):

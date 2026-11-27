@@ -142,10 +142,11 @@ class ResolvedCitation(BaseModel):
         description="Exact textual passage of the cited chunk.",
     )
     score: float = Field(
-        description="Retrieval cosine similarity score.",
+        description="Retrieval relevance score (cosine similarity for dense, ts_rank_cd for lexical, or RRF score).",
     )
-    cosine_distance: float = Field(
-        description="Raw cosine distance from similarity search.",
+    cosine_distance: float | None = Field(
+        default=None,
+        description="Raw cosine distance from similarity search (None for lexical or lexical-only fused candidates).",
     )
     page_number: int | None = Field(
         default=None,

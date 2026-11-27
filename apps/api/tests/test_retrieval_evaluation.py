@@ -30,6 +30,7 @@ from app.services.embedding import EmbeddingService
 from app.services.ingestion import IngestionService
 from app.services.retrieval import RetrievalService
 from app.storage.local import LocalStorageService
+from tests.conftest import get_isolated_test_database_url
 
 FIXTURES_DIR = Path(__file__).parent / "evaluation" / "fixtures"
 CASES_FILE = Path(__file__).parent / "evaluation" / "baseline_retrieval_cases.json"
@@ -77,7 +78,7 @@ def test_bge_small_semantic_retrieval_evaluation(tmp_path: Path) -> None:
     assert len(unanswerable_cases) >= 5, f"Expected >= 5 unanswerable cases, got {len(unanswerable_cases)}"
 
     # 2. Database connection & two-layer savepoint transaction isolation
-    pg_url = "postgresql+psycopg://evidencedesk:replace_with_a_local_secret@127.0.0.1:5432/evidencedesk"
+    pg_url = get_isolated_test_database_url()
     engine = sa.create_engine(pg_url)
     conn = engine.connect()
     outer_trans = conn.begin()

@@ -30,6 +30,8 @@ from fastapi.testclient import TestClient
 import httpx
 import pytest
 import sqlalchemy as sa
+
+pytestmark = pytest.mark.ollama_live
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_db_session, get_retrieval_service
@@ -43,6 +45,7 @@ from app.services.embedding import EmbeddingService
 from app.services.ingestion import IngestionResult, IngestionService
 from app.services.retrieval import RetrievalService
 from app.storage.local import LocalStorageService
+from tests.conftest import get_isolated_test_database_url
 
 
 # Controlled synthetic technical specification with verified distinctive facts
@@ -197,7 +200,9 @@ def qwen_eval_context(
     4. Two-layer savepoint database isolation ensures zero persisted records.
     5. Document is ingested once per test function with distinct chunk boundaries.
     """
+    test_db_url = get_isolated_test_database_url()
     settings = Settings(
+        DATABASE_URL=test_db_url,
         DOCUMENT_STORAGE_PATH=str(tmp_path / "qwen_eval_storage"),
         GENERATION_PROVIDER="ollama",
         GENERATION_MODEL="qwen3:4b",

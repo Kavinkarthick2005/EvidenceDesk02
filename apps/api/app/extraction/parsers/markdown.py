@@ -106,7 +106,7 @@ class MarkdownExtractor:
                 )
 
                 # An orphan heading has subsequent headings and no body lines before the next heading
-                body_lines = [l for l in lines[heading_end:end] if l.strip()]
+                body_lines = [line_item for line_item in lines[heading_end:end] if line_item.strip()]
                 has_subsequent = idx + 1 < len(headings)
 
                 if not body_lines:
