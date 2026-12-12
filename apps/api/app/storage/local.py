@@ -260,3 +260,25 @@ class LocalStorageService:
 
         path = self._resolve_path(storage_key)
         return path.is_file()
+
+    def list_managed_files(self) -> list[tuple[str, float]]:
+        """List direct non-symlink files inside storage_root with their modification timestamps.
+
+        Never follows symlinks or traverses outside `storage_root`.
+        """
+        if not self.storage_root.exists() or not self.storage_root.is_dir():
+            return []
+
+        resolved_root = self._normalize_resolved_path(self.storage_root.resolve())
+        results: list[tuple[str, float]] = []
+        for entry in self.storage_root.iterdir():
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            resolved_entry = self._normalize_resolved_path(entry.resolve())
+            if not resolved_entry.is_relative_to(resolved_root) or resolved_entry.parent != resolved_root:
+                continue
+            try:
+                results.append((entry.name, entry.stat().st_mtime))
+            except OSError:
+                continue
+        return results

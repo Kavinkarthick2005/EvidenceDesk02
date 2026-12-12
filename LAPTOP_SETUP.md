@@ -134,5 +134,18 @@ uvicorn app.main:app --app-dir apps/api --host 127.0.0.1 --port 8000 --reload
 1. Verify `docker compose ps` shows `evidencedesk-postgres` healthy before running DB-backed tests or `alembic` commands.
 2. Always run `alembic` from the repository root (`d:\EvidenceTask` / `EvidenceDesk02`) so `alembic.ini` resolves `apps/api/alembic` and `prepend_sys_path` cleanly.
 3. For offline test runs without downloading HuggingFace weights, set `TRANSFORMERS_OFFLINE=1` and `HF_HUB_OFFLINE=1` (as in `.github/workflows/ci.yml`).
-4. To enable real local LLM answers via Ollama, install Ollama on the laptop, pull your model, and set `GENERATION_PROVIDER=ollama` and `GENERATION_MODEL=<model>` in `.env`.
+4. **Local LLM (Stage 9.3E selected configuration)**: Install Ollama, pull the selected non-thinking instruction model `qwen3:4b-instruct-2507-q4_K_M` (digest `0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0`; `qwen3:4b` is retained as fallback), and set in `.env`:
+   - `GENERATION_PROVIDER=ollama`
+   - `GENERATION_MODEL=qwen3:4b-instruct-2507-q4_K_M`
+   - `OLLAMA_NUM_CTX=4096`, `OLLAMA_NUM_PREDICT=512`, `OLLAMA_KEEP_ALIVE=5m`
+   - `MAX_CONCURRENT_GENERATIONS=1`, `MAX_PENDING_GENERATIONS=4`, `GENERATION_ADMISSION_TIMEOUT_SECONDS=5.0`
+   - `QA_OVERALL_TIMEOUT_SECONDS=90.0`, `OLLAMA_TIMEOUT_SECONDS=80.0`, `OLLAMA_CONNECT_TIMEOUT_SECONDS=5.0`
+   - `EMBEDDING_BATCH_SIZE=32`, `INGESTION_WORKER_CONCURRENCY=1`
+   For fast offline tests without Ollama, tests override `GENERATION_PROVIDER=mock`.
+5. Stage 9.3D.2 adds process-local resource protection and admission control settings (see `.env.example`):
+   - **Rate limiting**: `RATE_LIMIT_ENABLED`, `RATE_LIMIT_PREAUTH_RPM`, `RATE_LIMIT_HEALTH_RPM`, `RATE_LIMIT_API_RPM`, `RATE_LIMIT_QA_RPM`, `RATE_LIMIT_UPLOAD_RPM`, `RATE_LIMIT_ADMIN_RPM`, `RATE_LIMIT_WORKSPACE_MULTIPLIER`, `RATE_LIMIT_MAX_BUCKETS`, `RATE_LIMIT_BUCKET_IDLE_TTL_SECONDS`, `TRUSTED_PROXY_CIDRS` (empty by default; only set when behind a trusted reverse proxy).
+   - **Generation concurrency & timeouts**: `MAX_CONCURRENT_GENERATIONS`, `MAX_PENDING_GENERATIONS`, `GENERATION_ADMISSION_TIMEOUT_SECONDS`, `QA_OVERALL_TIMEOUT_SECONDS`, `OLLAMA_TIMEOUT_SECONDS`, `OLLAMA_CONNECT_TIMEOUT_SECONDS`, `OLLAMA_NUM_CTX`, `OLLAMA_NUM_PREDICT`, `OLLAMA_KEEP_ALIVE`.
+   - **DB & storage bounds**: `DB_POOL_CHECKOUT_TIMEOUT_SECONDS`, `DB_STATEMENT_TIMEOUT_MS`, `INGESTION_STATEMENT_TIMEOUT_MS`, `MAX_EXTRACTED_TEXT_CHARS`, `MAX_PDF_PAGES`, `MAX_DOCUMENT_CHUNKS`, `MIN_FREE_DISK_MB`, and `INGESTION_ORPHAN_RECONCILE_*`.
+6. **Database backups & restore**: Create a custom-format backup with `pg_dump -Fc -U evidencedesk -d evidencedesk -f /tmp/backup.dump` inside `evidencedesk-postgres` and copy out via `docker cp`. Validate with `pg_restore --list` and test restores in a disposable database before migrations.
+
 

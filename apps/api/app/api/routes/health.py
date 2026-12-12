@@ -43,15 +43,36 @@ def get_readiness(
     db: Session = Depends(get_db_session),
     settings: Settings = Depends(get_settings),
 ) -> ReadinessResponse:
-    """Verify operational readiness by checking PostgreSQL database connectivity."""
+    """Verify operational readiness by checking PostgreSQL database connectivity and optional schema revision."""
     try:
         db.execute(sa.text("SELECT 1"))
     except Exception as exc:
-        logger.error("Readiness probe failed: unable to connect to database: %s", exc)
+        logger.error("Readiness probe failed: unable to connect to database.")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Service unavailable: database connectivity check failed.",
         ) from exc
+
+    expected_rev = (settings.EXPECTED_ALEMBIC_REVISION or "").strip()
+    if expected_rev:
+        try:
+            actual_rev = db.execute(sa.text("SELECT version_num FROM alembic_version LIMIT 1")).scalar_one_or_none()
+        except Exception as exc:
+            logger.error("Readiness probe failed: unable to verify schema revision.")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Service unavailable: schema revision check failed.",
+            ) from exc
+        if actual_rev != expected_rev:
+            logger.warning(
+                "Readiness probe failed: schema revision mismatch (expected=%s, actual=%s).",
+                expected_rev,
+                actual_rev,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Service unavailable: incompatible database schema revision.",
+            )
 
     return ReadinessResponse(
         status="ready",

@@ -81,6 +81,12 @@ class APIKey(Base):
         nullable=True,
         doc="Timestamp recording when this key was last used to authenticate an API request.",
     )
+    replaced_by_key_id: Mapped[uuid.UUID | None] = mapped_column(
+        sa.UUID(as_uuid=True),
+        sa.ForeignKey("api_keys.id", ondelete="SET NULL", name="fk_api_keys_replaced_by_key_id_api_keys"),
+        nullable=True,
+        doc="Optional replacement key UUID populated when this credential is rotated.",
+    )
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True),
         server_default=sa.func.now(),

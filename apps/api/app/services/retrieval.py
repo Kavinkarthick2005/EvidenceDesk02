@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 import logging
 import math
+import time
 from typing import Any
 import uuid
 
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql.expression import BinaryExpression, ColumnElement
 
 from app.core.config import Settings, get_settings
+from app.core.metrics import metrics_registry
 from app.embeddings import EmbeddingProvider, get_embedding_provider
 from app.embeddings.exceptions import EmbeddingError
 from app.models.chunk import Chunk
@@ -190,6 +192,9 @@ class RetrievalService:
             RetrievalError: If query embedding, database search, or reranking fails.
             ValueError: If an item in document_ids cannot be parsed as a UUID or strategy is invalid or fusion_alpha is out of range.
         """
+        if workspace_id is None:
+            raise ValueError("workspace_id is required for retrieval.")
+
         if not isinstance(query, str):
             raise InvalidQueryError(f"Query must be a string, got {type(query).__name__}.")
 
@@ -275,11 +280,16 @@ class RetrievalService:
                 )
 
             try:
+                rerank_start = time.perf_counter()
                 reranked_chunks = reranker.rerank(
                     query=base_res.query,
                     candidates=base_res.results,
                     top_n=top_k,
                     fusion_alpha=fusion_alpha,
+                )
+                metrics_registry.rag_stage_duration_seconds.observe(
+                    max(0.0, time.perf_counter() - rerank_start),
+                    stage="rerank",
                 )
             except RerankerError:
                 raise
@@ -287,9 +297,14 @@ class RetrievalService:
                 raise RetrievalError(f"Reranking inference failed: {exc}") from exc
 
             # Evaluate Tier 1 Retrieval Coarse Gate on raw cross-encoder logits
+            gate_start = time.perf_counter()
             is_accepted, max_logit = evaluate_coarse_abstention_gate(
                 candidates=reranked_chunks,
                 threshold=active_threshold,
+            )
+            metrics_registry.rag_stage_duration_seconds.observe(
+                max(0.0, time.perf_counter() - gate_start),
+                stage="evidence_gate",
             )
 
             if not is_accepted:
@@ -342,13 +357,19 @@ class RetrievalService:
         active_strategy = RetrievalStrategy(strategy) if strategy is not None else self.strategy
 
         if active_strategy == RetrievalStrategy.DENSE_ONLY:
-            return self._retrieve_dense(
+            dense_start = time.perf_counter()
+            dense_res = self._retrieve_dense(
                 query=query,
                 top_k=top_k,
                 document_ids=document_ids,
                 score_threshold=score_threshold,
                 workspace_id=workspace_id,
             )
+            metrics_registry.rag_stage_duration_seconds.observe(
+                max(0.0, time.perf_counter() - dense_start),
+                stage="dense_retrieve",
+            )
+            return dense_res
 
         if active_strategy == RetrievalStrategy.LEXICAL_ONLY:
             if score_threshold is not None:
@@ -356,6 +377,9 @@ class RetrievalService:
                     "score_threshold is a cosine similarity threshold and cannot be applied to lexical retrieval. "
                     "For lexical retrieval, omit score_threshold or use dense_only strategy."
                 )
+            if workspace_id is None:
+                raise ValueError("workspace_id is required for retrieval.")
+
             if not isinstance(query, str):
                 raise InvalidQueryError(f"Query must be a string, got {type(query).__name__}.")
             stripped_query = query.strip()
@@ -370,11 +394,16 @@ class RetrievalService:
             if top_k < 1 or top_k > 50:
                 raise InvalidTopKError(f"top_k ({top_k}) must be between 1 and 50.")
 
+            lex_start = time.perf_counter()
             lex_res = self._get_lexical_service().retrieve(
                 query=stripped_query,
                 top_k=top_k,
                 document_ids=document_ids,
                 workspace_id=workspace_id,
+            )
+            metrics_registry.rag_stage_duration_seconds.observe(
+                max(0.0, time.perf_counter() - lex_start),
+                stage="lexical_retrieve",
             )
             return RetrievalResponse(
                 query=stripped_query,
@@ -389,6 +418,9 @@ class RetrievalService:
                     "score_threshold is a cosine similarity threshold and cannot be safely applied to fused RRF scores. "
                     "For hybrid retrieval, omit score_threshold or use dense_only strategy."
                 )
+            if workspace_id is None:
+                raise ValueError("workspace_id is required for retrieval.")
+
             if not isinstance(query, str):
                 raise InvalidQueryError(f"Query must be a string, got {type(query).__name__}.")
             stripped_query = query.strip()
@@ -404,6 +436,7 @@ class RetrievalService:
                 raise InvalidTopKError(f"top_k ({top_k}) must be between 1 and 50.")
 
             # Run dense retrieval branch with top_k
+            dense_start = time.perf_counter()
             dense_res = self._retrieve_dense(
                 query=stripped_query,
                 top_k=top_k,
@@ -411,22 +444,36 @@ class RetrievalService:
                 score_threshold=None,
                 workspace_id=workspace_id,
             )
+            metrics_registry.rag_stage_duration_seconds.observe(
+                max(0.0, time.perf_counter() - dense_start),
+                stage="dense_retrieve",
+            )
 
             # Run lexical retrieval branch with top_k
+            lex_start = time.perf_counter()
             lex_res = self._get_lexical_service().retrieve(
                 query=stripped_query,
                 top_k=top_k,
                 document_ids=document_ids,
                 workspace_id=workspace_id,
             )
+            metrics_registry.rag_stage_duration_seconds.observe(
+                max(0.0, time.perf_counter() - lex_start),
+                stage="lexical_retrieve",
+            )
 
             # Perform Reciprocal Rank Fusion
+            fuse_start = time.perf_counter()
             active_rrf_config = rrf_config or self.rrf_config
             fused_results = reciprocal_rank_fusion(
                 dense_candidates=dense_res.results,
                 lexical_candidates=lex_res.results,
                 config=active_rrf_config,
                 top_k=top_k,
+            )
+            metrics_registry.rag_stage_duration_seconds.observe(
+                max(0.0, time.perf_counter() - fuse_start),
+                stage="hybrid_fuse",
             )
 
             return RetrievalResponse(
@@ -448,6 +495,9 @@ class RetrievalService:
     ) -> RetrievalResponse:
         """Internal execution of dense vector similarity search."""
         # Validate query
+        if workspace_id is None:
+            raise ValueError("workspace_id is required for retrieval.")
+
         if not isinstance(query, str):
             raise InvalidQueryError(f"Query must be a string, got {type(query).__name__}.")
 

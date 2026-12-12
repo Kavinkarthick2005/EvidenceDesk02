@@ -19,17 +19,30 @@ from typing import Any
 import uuid
 
 from app.core.config import Settings, get_settings
+from app.core.metrics import metrics_registry
 from app.generation.citation import CitationValidationResult, CitationValidator
 from app.generation.context import ContextBuilder, EvidenceContext
-from app.generation.exceptions import GenerationError
+from app.generation.exceptions import GenerationError, GenerationTimeoutError
 from app.generation.interface import GenerationProvider, GenerationResult
 from app.generation import get_generation_provider
 from app.models.workspace import DEFAULT_WORKSPACE_ID
 from app.schemas.qa import QACitation, QAResponse
+from app.schemas.retrieval import RRFConfig, RetrievalStrategy
 from app.services.exceptions import InvalidQueryError, RetrievalError
 from app.services.retrieval import RetrievalService
 
 logger = logging.getLogger(__name__)
+
+
+_FINITE_ABSTENTION_REASONS: frozenset[str] = frozenset({
+    "no_evidence_found",
+    "insufficient_evidence",
+    "citation_validation_failed",
+    "missing_citations",
+    "unsupported_citations",
+    "none",
+    "error",
+})
 
 
 class QuestionAnsweringService:
@@ -94,6 +107,9 @@ class QuestionAnsweringService:
             RetrievalError: If database search fails.
             GenerationError: If answer generation encounters an operational failure.
         """
+        if workspace_id is None:
+            raise InvalidQueryError("workspace_id is required for question answering.")
+
         if not isinstance(query, str):
             raise InvalidQueryError(f"Query must be a string, got {type(query).__name__}.")
 
@@ -106,6 +122,52 @@ class QuestionAnsweringService:
                 f"Query length ({len(stripped_query)}) exceeds maximum permitted limit of 2,000 characters."
             )
 
+        qa_start = time.perf_counter()
+        try:
+            response = self._answer_impl(
+                stripped_query=stripped_query,
+                top_k=top_k,
+                document_ids=document_ids,
+                score_threshold=score_threshold,
+                strategy=strategy,
+                rerank=rerank,
+                rrf_config=rrf_config,
+                fusion_alpha=fusion_alpha,
+                reranker_abstention_threshold=reranker_abstention_threshold,
+                workspace_id=workspace_id,
+            )
+        except Exception:
+            metrics_registry.rag_stage_duration_seconds.observe(
+                max(0.0, time.perf_counter() - qa_start),
+                stage="qa_total",
+            )
+            metrics_registry.qa_requests_total.inc(outcome="error", abstention_reason="error")
+            raise
+
+        metrics_registry.rag_stage_duration_seconds.observe(
+            max(0.0, time.perf_counter() - qa_start),
+            stage="qa_total",
+        )
+        outcome_lbl = "abstained" if response.is_abstained else "answered"
+        raw_reason = (response.abstention_reason or "none") if response.is_abstained else "none"
+        reason_lbl = raw_reason if raw_reason in _FINITE_ABSTENTION_REASONS else "other"
+        metrics_registry.qa_requests_total.inc(outcome=outcome_lbl, abstention_reason=reason_lbl)
+        return response
+
+    def _answer_impl(
+        self,
+        *,
+        stripped_query: str,
+        top_k: int,
+        document_ids: Sequence[uuid.UUID | str] | None,
+        score_threshold: float | None,
+        strategy: RetrievalStrategy | str | None,
+        rerank: bool | None,
+        rrf_config: RRFConfig | None,
+        fusion_alpha: float | None,
+        reranker_abstention_threshold: float | None,
+        workspace_id: uuid.UUID,
+    ) -> QAResponse:
         logger.info(
             "Starting QA orchestration: query_length=%d, top_k=%d, doc_filter_count=%d, score_threshold=%s, strategy=%s, rerank=%s",
             len(stripped_query),
@@ -138,6 +200,12 @@ class QuestionAnsweringService:
         retrieval_res = self.retrieval_service.retrieve(**retrieval_kwargs)
         retrieval_duration = time.perf_counter() - retrieval_start
         chunks = retrieval_res.results
+        # Release any read-only DB transaction/snapshot immediately before LLM generation
+        try:
+            self.retrieval_service.db.rollback()
+        except Exception:
+            pass
+        metrics_registry.rag_retrieved_evidence_count.observe(float(len(chunks)))
 
         configured_threshold = (
             retrieval_res.reranker_abstention_threshold
@@ -202,22 +270,35 @@ class QuestionAnsweringService:
             )
 
         # 3. Context Construction
+        prompt_start = time.perf_counter()
         context = self.context_builder.build_context(chunks)
+        metrics_registry.rag_stage_duration_seconds.observe(
+            max(0.0, time.perf_counter() - prompt_start),
+            stage="prompt_build",
+        )
 
         # 4. Generation
         gen_start = time.perf_counter()
         try:
-            gen_result = self.generation_provider.generate_answer(
-                query=stripped_query,
-                evidence=context.evidence_items,
-                nonce=context.nonce,
-            )
-        except TypeError:
-            gen_result = self.generation_provider.generate_answer(
-                query=stripped_query,
-                evidence=context.evidence_items,
-            )
+            try:
+                gen_result = self.generation_provider.generate_answer(
+                    query=stripped_query,
+                    evidence=context.evidence_items,
+                    nonce=context.nonce,
+                )
+            except TypeError:
+                gen_result = self.generation_provider.generate_answer(
+                    query=stripped_query,
+                    evidence=context.evidence_items,
+                )
+        except GenerationTimeoutError:
+            metrics_registry.generation_failures_total.inc(reason="timeout")
+            raise
+        except Exception:
+            metrics_registry.generation_failures_total.inc(reason="provider_error")
+            raise
         gen_duration = time.perf_counter() - gen_start
+        metrics_registry.rag_stage_duration_seconds.observe(max(0.0, gen_duration), stage="generate")
 
         logger.info(
             "Generation completed in %.3fs: model_id=%s, is_abstained=%s, reported_citations=%d",
@@ -250,7 +331,12 @@ class QuestionAnsweringService:
             )
 
         # 6. Citation Validation
+        val_start = time.perf_counter()
         val_result = self.citation_validator.validate(target=gen_result, context=context)
+        metrics_registry.rag_stage_duration_seconds.observe(
+            max(0.0, time.perf_counter() - val_start),
+            stage="citation_validate",
+        )
 
         logger.info(
             "Citation validation complete: is_valid=%s, has_citations=%s, valid_count=%d, unknown_count=%d, malformed_count=%d, unsupported_count=%d",

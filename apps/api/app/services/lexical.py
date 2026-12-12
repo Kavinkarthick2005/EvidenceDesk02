@@ -175,6 +175,9 @@ class LexicalRetrievalService:
             RetrievalError: If database query execution fails.
             ValueError: If an item in document_ids cannot be parsed as a UUID.
         """
+        if workspace_id is None:
+            raise ValueError("workspace_id is required for lexical retrieval.")
+
         # 1. Validate query
         if not isinstance(query, str):
             raise InvalidQueryError(f"Query must be a string, got {type(query).__name__}.")

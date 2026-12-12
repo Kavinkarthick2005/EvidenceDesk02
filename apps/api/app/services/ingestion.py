@@ -32,6 +32,7 @@ from app.extraction.service import ExtractionService, get_extraction_service
 from app.models.chunk import Chunk as ChunkModel
 from app.models.document import Document, DocumentStatus
 from app.models.embedding import ChunkEmbedding
+from app.models.ingestion_job import ACTIVE_JOB_STATUSES, IngestionJob
 from app.services.chunk import ChunkPersistenceService
 from app.services.embedding import EmbeddingService
 from app.services.exceptions import (
@@ -134,6 +135,8 @@ class IngestionService:
                     sa.update(Document)
                     .where(
                         Document.id == document.id,
+                        Document.workspace_id == document.workspace_id,
+                        Document.status == DocumentStatus.PROCESSING,
                         Document.updated_at == expected_updated_at,
                     )
                     .values(
@@ -237,6 +240,8 @@ class IngestionService:
                     sa.update(Document)
                     .where(
                         Document.id == document.id,
+                        Document.workspace_id == document.workspace_id,
+                        Document.status == DocumentStatus.PROCESSING,
                         Document.updated_at == expected_updated_at,
                     )
                     .values(
@@ -245,7 +250,14 @@ class IngestionService:
                     )
                     .returning(Document.id)
                 )
-                self.db.execute(stmt)
+                res = self.db.execute(stmt).scalar_one_or_none()
+                if res is None:
+                    self.db.rollback()
+                    logger.warning(
+                        "Worker lease expired or superseded for document '%s'; skipping failure status transition.",
+                        document.id,
+                    )
+                    return
                 self.db.commit()
                 self.db.refresh(document)
                 return
@@ -285,6 +297,7 @@ class IngestionService:
         document_id: uuid.UUID | str,
         lease_timeout_seconds: float = 600.0,
         force: bool = False,
+        workspace_id: uuid.UUID | str | None = None,
     ) -> Document:
         """Atomically claim a document for processing with lease timeout protection.
 
@@ -296,17 +309,40 @@ class IngestionService:
         - If document is in PROCESSING status and lease is active:
           raises DocumentBusyError.
 
+        Args:
+            document_id: Target document UUID.
+            lease_timeout_seconds: Timeout in seconds before a PROCESSING lease is considered stale.
+            force: Allow claiming a READY document for reprocessing.
+            workspace_id: Optional owning workspace UUID to enforce strict tenant isolation.
+
         Returns:
             The claimed Document instance with status set to PROCESSING.
 
         Raises:
-            DocumentNotFoundError: If the document UUID does not exist.
+            DocumentNotFoundError: If the document UUID does not exist in scope.
             DocumentBusyError: If the document is currently claimed by another active worker.
+            IngestionPersistenceError: If workspace ownership is missing or DB update fails.
         """
         doc_uuid = self._normalize_uuid(document_id)
-        document = self.db.get(Document, doc_uuid)
+        if workspace_id is not None:
+            ws_uuid = self._normalize_uuid(workspace_id)
+            document = self.db.execute(
+                sa.select(Document).where(
+                    Document.id == doc_uuid,
+                    Document.workspace_id == ws_uuid,
+                )
+            ).scalar_one_or_none()
+        else:
+            document = self.db.get(Document, doc_uuid)
+
         if document is None:
             raise DocumentNotFoundError(f"Document with ID '{doc_uuid}' not found.")
+
+        doc_ws_id = getattr(document, "workspace_id", None)
+        if doc_ws_id is None:
+            raise IngestionPersistenceError(
+                f"Document '{doc_uuid}' lacks workspace ownership; failing closed."
+            )
 
         now_utc = datetime.now(timezone.utc)
         lease_cutoff = now_utc - timedelta(seconds=lease_timeout_seconds)
@@ -329,6 +365,7 @@ class IngestionService:
             sa.update(Document)
             .where(
                 Document.id == doc_uuid,
+                Document.workspace_id == doc_ws_id,
                 sa.or_(
                     Document.status.in_(allowed_statuses),
                     sa.and_(
@@ -382,6 +419,11 @@ class IngestionService:
         Returns:
             List of recovered document UUIDs.
         """
+        if lease_timeout_seconds <= 0:
+            raise StaleJobRecoveryError(
+                f"lease_timeout_seconds must be positive, got {lease_timeout_seconds}."
+            )
+
         now_utc = datetime.now(timezone.utc)
         lease_cutoff = now_utc - timedelta(seconds=lease_timeout_seconds)
 
@@ -397,6 +439,13 @@ class IngestionService:
             )
             .returning(Document.id)
         )
+        if sa.inspect(self.db.get_bind()).has_table("ingestion_jobs"):
+            stmt = stmt.where(
+                ~sa.exists().where(
+                    IngestionJob.document_id == Document.id,
+                    IngestionJob.status.in_(ACTIVE_JOB_STATUSES),
+                )
+            )
         if workspace_id is not None:
             stmt = stmt.where(Document.workspace_id == workspace_id)
         try:
@@ -421,6 +470,7 @@ class IngestionService:
         content: bytes | None = None,
         config: ChunkingConfig | None = None,
         lease_timeout_seconds: float = 600.0,
+        workspace_id: uuid.UUID | str | None = None,
     ) -> IngestionResult:
         """Run the end-to-end extraction, chunking, embedding, and coordinated persistence pipeline.
 
@@ -429,21 +479,54 @@ class IngestionService:
             content: Optional raw document bytes. If omitted, bytes are read from storage.
             config: Optional ChunkingConfig override for token limits and overlap.
             lease_timeout_seconds: Timeout for active processing leases (default 600s).
+            workspace_id: Optional owning workspace UUID to enforce strict tenant isolation.
 
         Returns:
             IngestionResult containing document ID, final status, chunk count, and persisted chunks/embeddings.
 
         Raises:
-            DocumentNotFoundError: If the document or its storage file does not exist.
+            DocumentNotFoundError: If the document or its storage file does not exist in scope.
             DocumentBusyError: If the document is currently claimed by another active worker.
             IngestionExtractionError: If text or structure extraction fails.
             IngestionChunkingError: If partitioning into chunks fails.
             IngestionPersistenceError: If database persistence or embedding generation fails.
         """
         doc_uuid = self._normalize_uuid(document_id)
-        document = self.db.get(Document, doc_uuid)
+        if workspace_id is not None:
+            ws_uuid = self._normalize_uuid(workspace_id)
+            document = self.db.execute(
+                sa.select(Document).where(
+                    Document.id == doc_uuid,
+                    Document.workspace_id == ws_uuid,
+                )
+            ).scalar_one_or_none()
+        else:
+            document = self.db.get(Document, doc_uuid)
+
         if document is None:
             raise DocumentNotFoundError(f"Document with ID '{doc_uuid}' not found.")
+
+        doc_workspace_id = getattr(document, "workspace_id", None)
+        if doc_workspace_id is None:
+            raise IngestionPersistenceError(
+                f"Document '{doc_uuid}' lacks workspace ownership; failing closed."
+            )
+
+        # Refuse legacy direct ingestion if an active durable ingestion job owns this document.
+        if sa.inspect(self.db.get_bind()).has_table("ingestion_jobs"):
+            has_active_job = self.db.execute(
+                sa.select(
+                    sa.exists().where(
+                        IngestionJob.document_id == doc_uuid,
+                        IngestionJob.workspace_id == doc_workspace_id,
+                        IngestionJob.status.in_(ACTIVE_JOB_STATUSES),
+                    )
+                )
+            ).scalar_one()
+            if has_active_job:
+                raise DocumentBusyError(
+                    f"Document '{doc_uuid}' is governed by an active durable ingestion job."
+                )
 
         # Check if already PROCESSING with active lease to prevent concurrent worker execution
         if document.status == DocumentStatus.PROCESSING:
@@ -466,6 +549,7 @@ class IngestionService:
             doc_uuid,
             lease_timeout_seconds=lease_timeout_seconds,
             force=(initial_status == DocumentStatus.READY),
+            workspace_id=doc_workspace_id,
         )
         claim_timestamp = claimed_doc.updated_at
         document = claimed_doc
@@ -548,12 +632,14 @@ class IngestionService:
                 chunks=chunking_result,
                 replace=True,
                 commit=False,
+                workspace_id=doc_workspace_id,
             )
             persisted_embeddings = self.embedding_service.store_embeddings(
                 document_id=doc_uuid,
                 chunks=persisted_chunks,
                 vectors=embedding_vectors,
                 commit=False,
+                workspace_id=doc_workspace_id,
             )
             self._mark_status(document, DocumentStatus.READY, expected_updated_at=claim_timestamp)
         except IngestionPersistenceError:

@@ -1,0 +1,156 @@
+# EvidenceDesk Isolated Deployment / Smoke-Test Compose Configuration
+#
+# Preserves compose.yaml (evidencedesk-postgres / evidencedesk_postgres_data).
+# Usage:
+#   1. Copy .env.deploy.example to .env.deploy and fill local secrets.
+#   2. Start DB:  docker compose -f compose.deploy.yaml --env-file .env.deploy up -d deploy-db
+#   3. Provision: docker compose -f compose.deploy.yaml --env-file .env.deploy --profile ops run --rm provision-roles
+#   4. Migrate:   docker compose -f compose.deploy.yaml --env-file .env.deploy --profile ops run --rm migrate
+#   5. Bootstrap: docker compose -f compose.deploy.yaml --env-file .env.deploy --profile ops run --rm bootstrap
+#   6. Start App: docker compose -f compose.deploy.yaml --env-file .env.deploy up -d deploy-db api web
+
+name: evidencedesk-deploy
+
+services:
+  deploy-db:
+    image: pgvector/pgvector:0.8.0-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DEPLOY_POSTGRES_DB:-evidencedesk_deploy}
+      POSTGRES_USER: ${DEPLOY_POSTGRES_ADMIN_USER:-postgres}
+      POSTGRES_PASSWORD: ${DEPLOY_POSTGRES_ADMIN_PASSWORD:?Set DEPLOY_POSTGRES_ADMIN_PASSWORD}
+    ports:
+      - "127.0.0.1:${DEPLOY_POSTGRES_PORT:-5434}:5432"
+    volumes:
+      - deploy_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DEPLOY_POSTGRES_ADMIN_USER:-postgres} -d ${DEPLOY_POSTGRES_DB:-evidencedesk_deploy}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  provision-roles:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    profiles: ["ops"]
+    depends_on:
+      deploy-db:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      ADMIN_DATABASE_URL: postgresql+psycopg://${DEPLOY_POSTGRES_ADMIN_USER:-postgres}:${DEPLOY_POSTGRES_ADMIN_PASSWORD:?Set DEPLOY_POSTGRES_ADMIN_PASSWORD}@deploy-db:5432/${DEPLOY_POSTGRES_DB:-evidencedesk_deploy}
+    volumes:
+      - ${DEPLOY_SECRETS_DIR:-./data/deploy_secrets}:/app/data/deploy-secrets
+    command:
+      [
+        "python",
+        "-m",
+        "app.db.roles",
+        "--admin-env",
+        "ADMIN_DATABASE_URL",
+        "--migrator-role",
+        "${DEPLOY_POSTGRES_MIGRATOR_USER:-ed_migrator_deploy}",
+        "--runtime-role",
+        "${DEPLOY_POSTGRES_RUNTIME_USER:-ed_runtime_deploy}",
+        "--allow-non-test",
+        "--output-file",
+        "/app/data/deploy-secrets/roles.json",
+      ]
+    restart: "no"
+
+  migrate:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    profiles: ["ops"]
+    depends_on:
+      deploy-db:
+        condition: service_healthy
+    env_file:
+      - ${DEPLOY_ENV_FILE:-.env.deploy}
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      DATABASE_URL: postgresql+psycopg://${DEPLOY_POSTGRES_MIGRATOR_USER:-ed_migrator_deploy}:${DEPLOY_POSTGRES_MIGRATOR_PASSWORD}@deploy-db:5432/${DEPLOY_POSTGRES_DB:-evidencedesk_deploy}
+    command: ["alembic", "-c", "/app/alembic.ini", "upgrade", "head"]
+    restart: "no"
+
+  bootstrap:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    profiles: ["ops"]
+    depends_on:
+      deploy-db:
+        condition: service_healthy
+    env_file:
+      - ${DEPLOY_ENV_FILE:-.env.deploy}
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      DATABASE_URL: postgresql+psycopg://${DEPLOY_POSTGRES_MIGRATOR_USER:-ed_migrator_deploy}:${DEPLOY_POSTGRES_MIGRATOR_PASSWORD}@deploy-db:5432/${DEPLOY_POSTGRES_DB:-evidencedesk_deploy}
+    volumes:
+      - ${DEPLOY_SECRETS_DIR:-./data/deploy_secrets}:/app/data/deploy-secrets
+    command:
+      [
+        "python",
+        "-m",
+        "app.auth.bootstrap",
+        "--email",
+        "${BOOTSTRAP_ADMIN_EMAIL:-admin@evidencedesk.local}",
+        "--display-name",
+        "${BOOTSTRAP_ADMIN_DISPLAY_NAME:-Local Admin}",
+        "--expected-db",
+        "${DEPLOY_POSTGRES_DB:-evidencedesk_deploy}",
+        "--output-file",
+        "/app/data/deploy-secrets/bootstrap-admin.json",
+      ]
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      deploy-db:
+        condition: service_healthy
+    env_file:
+      - ${DEPLOY_ENV_FILE:-.env.deploy}
+    environment:
+      API_HOST: 0.0.0.0
+      API_PORT: 8000
+      DATABASE_URL: postgresql+psycopg://${DEPLOY_POSTGRES_RUNTIME_USER:-ed_runtime_deploy}:${DEPLOY_POSTGRES_RUNTIME_PASSWORD:?Set DEPLOY_POSTGRES_RUNTIME_PASSWORD}@deploy-db:5432/${DEPLOY_POSTGRES_DB:-evidencedesk_deploy}
+      DEPLOY_POSTGRES_ADMIN_PASSWORD: ""
+      DEPLOY_POSTGRES_MIGRATOR_PASSWORD: ""
+      DOCUMENT_STORAGE_PATH: /app/data/documents
+      HF_HOME: /app/data/hf_cache
+      TRANSFORMERS_OFFLINE: "1"
+      HF_HUB_OFFLINE: "1"
+    ports:
+      - "127.0.0.1:${DEPLOY_API_PORT:-8001}:8000"
+    volumes:
+      - deploy_documents_data:/app/data/documents
+      - ${HF_CACHE_HOST_PATH:-./data/hf_cache}:/app/data/hf_cache:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      EVIDENCEDESK_API_BASE_URL: http://api:8000
+      EVIDENCEDESK_WEB_ORIGIN: http://127.0.0.1:${DEPLOY_WEB_PORT:-3001}
+      EVIDENCEDESK_SESSION_TTL_SECONDS: ${EVIDENCEDESK_SESSION_TTL_SECONDS:-3600}
+    ports:
+      - "127.0.0.1:${DEPLOY_WEB_PORT:-3001}:3000"
+
+volumes:
+  deploy_postgres_data:
+  deploy_documents_data:

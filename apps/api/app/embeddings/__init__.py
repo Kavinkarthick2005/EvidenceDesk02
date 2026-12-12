@@ -1,7 +1,8 @@
 """EvidenceDesk embedding package providing interfaces, implementations, and factory."""
 
 import logging
-from typing import TYPE_CHECKING
+import threading
+from typing import Any
 
 from app.core.config import Settings, get_settings
 from app.embeddings.exceptions import (
@@ -17,22 +18,38 @@ from app.embeddings.mock import DeterministicMockEmbeddingProvider
 
 logger = logging.getLogger(__name__)
 
-_embedding_provider_instance: EmbeddingProvider | None = None
+_EMBEDDING_CACHE_MAX = 4
+_embedding_provider_lock = threading.Lock()
+_embedding_provider_cache: dict[tuple[Any, ...], EmbeddingProvider] = {}
+
+
+def _cache_key(app_settings: Settings) -> tuple[Any, ...]:
+    return (
+        app_settings.EMBEDDING_PROVIDER.lower().strip(),
+        str(app_settings.EMBEDDING_MODEL),
+        int(app_settings.EMBEDDING_DIMENSION),
+        str(app_settings.EMBEDDING_DEVICE),
+        int(app_settings.EMBEDDING_BATCH_SIZE),
+        int(app_settings.EMBEDDING_NUM_THREADS) if app_settings.EMBEDDING_NUM_THREADS is not None else None,
+    )
 
 
 def get_embedding_provider(settings: Settings | None = None) -> EmbeddingProvider:
-    """Return a shared or configured EmbeddingProvider instance.
+    """Return a thread-safe, config-keyed EmbeddingProvider instance.
 
-    Inspects settings.EMBEDDING_PROVIDER ('mock' or 'sentence_transformers').
-    Defaults to DeterministicMockEmbeddingProvider for fast, offline operation.
+    Caches initialized providers by embedding configuration tuple to avoid
+    redundant model weight loading across concurrent retrieval and ingestion
+    workers while preventing stale providers when settings change.
     """
-    global _embedding_provider_instance
     app_settings = settings or get_settings()
+    key = _cache_key(app_settings)
 
-    # If explicit settings are passed, or no singleton exists, create provider
-    if settings is not None or _embedding_provider_instance is None:
-        provider_type = app_settings.EMBEDDING_PROVIDER.lower().strip()
+    with _embedding_provider_lock:
+        cached = _embedding_provider_cache.get(key)
+        if cached is not None:
+            return cached
 
+        provider_type = key[0]
         if provider_type in ("mock", "deterministic_mock"):
             provider: EmbeddingProvider = DeterministicMockEmbeddingProvider(
                 model_id=app_settings.EMBEDDING_MODEL,
@@ -61,18 +78,17 @@ def get_embedding_provider(settings: Settings | None = None) -> EmbeddingProvide
                 f"does not match required schema dimension {app_settings.EMBEDDING_DIMENSION}."
             )
 
-        if settings is not None:
-            return provider
-
-        _embedding_provider_instance = provider
-
-    return _embedding_provider_instance
+        if len(_embedding_provider_cache) >= _EMBEDDING_CACHE_MAX:
+            oldest_key = next(iter(_embedding_provider_cache))
+            _embedding_provider_cache.pop(oldest_key, None)
+        _embedding_provider_cache[key] = provider
+        return provider
 
 
 def reset_embedding_state() -> None:
-    """Reset cached embedding provider instance (used for test isolation)."""
-    global _embedding_provider_instance
-    _embedding_provider_instance = None
+    """Reset cached embedding provider instances (used for test isolation)."""
+    with _embedding_provider_lock:
+        _embedding_provider_cache.clear()
 
 
 __all__ = [

@@ -1,0 +1,40 @@
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+!.env.deploy.example
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local data, backups, uploads, and model artifacts
+data/
+uploads/
+models/
+*.bak
+*.dump
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Git and editor metadata
+.git/
+.github/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Frontend dependencies and build artifacts
+**/node_modules/
+**/.next/
+apps/web/coverage/

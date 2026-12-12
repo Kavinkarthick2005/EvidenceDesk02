@@ -1,0 +1,4 @@
+# Enforce LF line endings for checksum-sensitive assets and evaluation fixtures across OSes
+*.tiktoken text eol=lf
+apps/api/tests/evaluation/fixtures/*.md text eol=lf
+apps/api/tests/evaluation/*.json text eol=lf

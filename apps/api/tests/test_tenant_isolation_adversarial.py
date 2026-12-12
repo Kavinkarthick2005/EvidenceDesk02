@@ -66,8 +66,8 @@ def tenant_adversarial_env(tmp_path_factory) -> Generator[dict, None, None]:
     db_url = get_isolated_test_database_url()
     cfg = get_test_alembic_config(db_url)
 
-    # 1. Upgrade to 0008
-    alembic.command.upgrade(cfg, "0008_add_workspace_isolation_to_documents_and_chunks")
+    # 1. Upgrade to current Alembic head
+    alembic.command.upgrade(cfg, "head")
 
     engine = sa.create_engine(db_url)
     storage_path = tmp_path_factory.mktemp("adversarial_storage")

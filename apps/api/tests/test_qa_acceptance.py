@@ -211,7 +211,7 @@ def test_qa_e2e_full_lifecycle_grounded_answer(
 
     # 1. Upload via POST /documents
     upload_resp = client.post(
-        "/documents",
+        "/documents?auto_ingest=false",
         files={"file": ("apex_annual_report_2026.md", FIXTURE_FINANCIAL_REPORT, "text/markdown")},
     )
     assert upload_resp.status_code == 201
@@ -265,7 +265,7 @@ def test_qa_e2e_unanswerable_query_honest_abstention(
 
     # Ingest document
     upload_resp = client.post(
-        "/documents",
+        "/documents?auto_ingest=false",
         files={"file": ("apex_annual_report_2026.md", FIXTURE_FINANCIAL_REPORT, "text/markdown")},
     )
     doc_id = uuid.UUID(upload_resp.json()["id"])
@@ -297,7 +297,7 @@ def test_qa_e2e_document_id_scoping(
 
     # Upload Doc A (Financial Report)
     resp_a = client.post(
-        "/documents",
+        "/documents?auto_ingest=false",
         files={"file": ("apex_financials.md", FIXTURE_FINANCIAL_REPORT, "text/markdown")},
     )
     doc_a_id = uuid.UUID(resp_a.json()["id"])
@@ -305,7 +305,7 @@ def test_qa_e2e_document_id_scoping(
 
     # Upload Doc B (HR Handbook)
     resp_b = client.post(
-        "/documents",
+        "/documents?auto_ingest=false",
         files={"file": ("apex_hr.md", FIXTURE_HR_HANDBOOK, "text/markdown")},
     )
     doc_b_id = uuid.UUID(resp_b.json()["id"])
@@ -346,7 +346,7 @@ def test_qa_e2e_score_threshold_filtering(
     client, ingestion_service, _, _ = acceptance_context
 
     upload_resp = client.post(
-        "/documents",
+        "/documents?auto_ingest=false",
         files={"file": ("apex_annual_report_2026.md", FIXTURE_FINANCIAL_REPORT, "text/markdown")},
     )
     doc_id = uuid.UUID(upload_resp.json()["id"])
@@ -388,7 +388,7 @@ def test_qa_e2e_cascading_deletion_and_cleanup(
 
     # 1. Ingest document
     upload_resp = client.post(
-        "/documents",
+        "/documents?auto_ingest=false",
         files={"file": ("apex_annual_report_2026.md", FIXTURE_FINANCIAL_REPORT, "text/markdown")},
     )
     doc_id = uuid.UUID(upload_resp.json()["id"])

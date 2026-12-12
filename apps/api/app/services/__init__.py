@@ -18,17 +18,32 @@ from app.services.exceptions import (
     IngestionChunkingError,
     IngestionError,
     IngestionExtractionError,
+    IngestionJobConflictError,
+    IngestionJobError,
+    IngestionJobLeaseError,
+    IngestionJobNotFoundError,
+    IngestionJobValidationError,
     IngestionPersistenceError,
+    QueueCapacityExceededError,
     InvalidQueryError,
     InvalidScoreThresholdError,
     InvalidTopKError,
+    MemberConflictError,
+    MemberNotFoundError,
     RerankerCandidateLimitError,
     RerankerConfigurationError,
     RerankerDisabledError,
     RerankerError,
     RerankerInferenceError,
     RetrievalError,
+    TenantPermissionDeniedError,
+    TenantServiceError,
+    TenantValidationError,
     UnsupportedDocumentTypeError,
+    UserConflictError,
+    UserNotFoundError,
+    WorkspaceConflictError,
+    WorkspaceNotFoundError,
 )
 from app.services.fusion import (
     FusedRetrievedChunk,
@@ -37,9 +52,12 @@ from app.services.fusion import (
     reciprocal_rank_fusion,
 )
 from app.services.ingestion import IngestionResult, IngestionService
+from app.services.ingestion_queue import IngestionJobQueueService
+from app.services.ingestion_worker import IngestionWorkerManager
 from app.services.lexical import LexicalRetrievalService, register_sqlite_fulltext_functions
 from app.services.qa import QuestionAnsweringService
 from app.services.retrieval import RetrievalService
+from app.services.tenant import TenantManagementService
 from app.schemas.retrieval import RerankedRetrievedChunk
 
 __all__ = [
@@ -61,9 +79,17 @@ __all__ = [
     "IngestionChunkingError",
     "IngestionError",
     "IngestionExtractionError",
+    "IngestionJobConflictError",
+    "IngestionJobError",
+    "IngestionJobLeaseError",
+    "IngestionJobNotFoundError",
+    "IngestionJobQueueService",
+    "IngestionJobValidationError",
     "IngestionPersistenceError",
     "IngestionResult",
     "IngestionService",
+    "IngestionWorkerManager",
+    "QueueCapacityExceededError",
     "InvalidQueryError",
     "InvalidScoreThresholdError",
     "InvalidTopKError",
@@ -79,7 +105,17 @@ __all__ = [
     "RetrievalError",
     "RetrievalService",
     "RetrievalStrategy",
+    "TenantManagementService",
+    "TenantPermissionDeniedError",
+    "TenantServiceError",
+    "TenantValidationError",
     "UnsupportedDocumentTypeError",
+    "UserConflictError",
+    "UserNotFoundError",
+    "WorkspaceConflictError",
+    "WorkspaceNotFoundError",
+    "MemberConflictError",
+    "MemberNotFoundError",
     "reciprocal_rank_fusion",
     "register_sqlite_fulltext_functions",
 ]

@@ -1,68 +1,40 @@
-"""Document API route handlers."""
+"""Document API route handlers integrated with the PostgreSQL durable ingestion queue."""
 
+import errno
 import logging
-import threading
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Path, Query, UploadFile, status
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, Depends, File, Path, Query, Request, UploadFile, status
 from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import get_document_service, require_scope
 from app.auth.permissions import Scope
 from app.auth.schemas import SecurityContext
 from app.core.config import Settings, get_settings
-from app.db.session import get_engine
-from app.models.document import Document, DocumentStatus
-from app.schemas.document import DocumentDeleteResponse, DocumentListResponse, DocumentResponse
+from app.core.resource_protection import DiskReservationManager, InsufficientDiskHeadroomError
+from app.models.document import DocumentStatus
+from app.models.ingestion_job import IngestionJobStatus
+from app.schemas.document import (
+    DocumentDeleteResponse,
+    DocumentIngestionStatusResponse,
+    DocumentListResponse,
+    DocumentResponse,
+    IngestionJobPublicStatus,
+)
 from app.services.document import DocumentService
-from app.services.exceptions import DocumentBusyError, DocumentSizeLimitError
-from app.services.ingestion import IngestionService
+from app.services.exceptions import DocumentBusyError, DocumentSizeLimitError, DocumentStorageError
+from app.services.ingestion_queue import IngestionJobQueueService
 
 logger = logging.getLogger(__name__)
-INGESTION_SEMAPHORE = threading.Semaphore(2)
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 
-def run_document_ingestion_background(document_id: uuid.UUID, settings: Settings | None = None) -> None:
-    """Execute document extraction, chunking, and vector embedding in a bounded background worker."""
-    acquired = INGESTION_SEMAPHORE.acquire(timeout=60.0)
-    if not acquired:
-        logger.warning(
-            "Ingestion worker semaphore timeout for document %s; concurrency limit reached.",
-            document_id,
-        )
-        return
-    try:
-        resolved_settings = settings or get_settings()
-        engine = get_engine(settings=resolved_settings)
-        with Session(engine) as session:
-            try:
-                doc = session.get(Document, document_id)
-            except Exception as exc:
-                logger.debug(
-                    "Document %s could not be loaded in background session (may be isolated test database or uncommitted transaction): %s",
-                    document_id,
-                    exc,
-                )
-                return
-            if doc is None:
-                logger.debug(
-                    "Document %s not found in background session (may be uncommitted test transaction).",
-                    document_id,
-                )
-                return
-            ingestion_service = IngestionService(db=session, settings=resolved_settings)
-            try:
-                ingestion_service.ingest_document(document_id)
-                logger.info("Background ingestion completed successfully for document %s.", document_id)
-            except DocumentBusyError:
-                logger.info("Document %s is already being processed by another worker.", document_id)
-            except Exception as exc:
-                logger.error("Background ingestion failed for document %s: %s", document_id, exc)
-    finally:
-        INGESTION_SEMAPHORE.release()
+def _notify_ingestion_worker(request: Request) -> None:
+    """Wake the lifespan-managed worker supervisor strictly after a DB transaction has committed."""
+    worker = getattr(request.app.state, "ingestion_worker", None)
+    if worker is not None:
+        worker.notify()
 
 
 @router.post(
@@ -72,52 +44,76 @@ def run_document_ingestion_background(document_id: uuid.UUID, settings: Settings
     summary="Upload and register a document",
     description=(
         "Accepts a multipart file upload, validates format and upload-size limits, "
-        "persists the raw file in storage, and records document metadata in the database "
-        "bound to the authenticated workspace. Optionally enqueues background processing."
+        "persists the raw file in storage, and atomically records document metadata and "
+        "(when auto_ingest=true) an ingestion job in PostgreSQL bound to the authenticated workspace."
     ),
 )
 async def upload_document(
+    request: Request,
     file: UploadFile = File(
         ...,
         description="Document file to upload (PDF, Markdown, or plain text)",
     ),
-    background_tasks: BackgroundTasks = None,
     auto_ingest: bool = Query(
         default=True,
-        description="Whether to automatically trigger background extraction, chunking, and embedding.",
+        description="Whether to atomically enqueue durable extraction, chunking, and embedding.",
     ),
     ctx: SecurityContext = Depends(require_scope(Scope.DOCUMENTS_WRITE)),
     service: DocumentService = Depends(get_document_service),
     settings: Settings = Depends(get_settings),
 ) -> DocumentResponse:
-    """Handle multipart document upload with size limit enforcement and background ingestion."""
+    """Handle multipart document upload with size limit enforcement and atomic job enqueue."""
     max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
-    # Stream file into memory bounded by max_bytes to prevent OOM DoS
     content = bytearray()
-    while chunk := await file.read(64 * 1024):
-        content.extend(chunk)
-        if len(content) > max_bytes:
-            raise DocumentSizeLimitError(
-                f"Document size exceeds configured maximum of {max_bytes} bytes "
-                f"({settings.MAX_UPLOAD_SIZE_MB} MB)."
-            )
+    try:
+        while chunk := await file.read(64 * 1024):
+            content.extend(chunk)
+            if len(content) > max_bytes:
+                raise DocumentSizeLimitError(
+                    f"Document size exceeds configured maximum of {max_bytes} bytes "
+                    f"({settings.MAX_UPLOAD_SIZE_MB} MB)."
+                )
+    finally:
+        await file.close()
 
     filename = file.filename or ""
     content_type = file.content_type or ""
 
-    # Execute synchronous storage and database persistence in threadpool
-    document = await run_in_threadpool(
-        service.create_document,
-        content=bytes(content),
-        original_filename=filename,
-        content_type=content_type,
-        workspace_id=ctx.workspace_id,
-        created_by_user_id=ctx.user_id,
-    )
+    disk_mgr = getattr(request.app.state, "disk_reservations", None)
+    if disk_mgr is None:
+        disk_mgr = DiskReservationManager()
+        request.app.state.disk_reservations = disk_mgr
 
-    if auto_ingest and background_tasks is not None:
-        background_tasks.add_task(run_document_ingestion_background, document.id, settings)
+    reserved = disk_mgr.reserve(
+        len(content),
+        storage_root=settings.resolved_document_storage_path,
+        min_free_mb=settings.MIN_FREE_DISK_MB,
+    )
+    try:
+        document = await run_in_threadpool(
+            service.create_document,
+            content=bytes(content),
+            original_filename=filename,
+            content_type=content_type,
+            workspace_id=ctx.workspace_id,
+            created_by_user_id=ctx.user_id,
+            enqueue_job=auto_ingest,
+            max_attempts=settings.INGESTION_MAX_ATTEMPTS,
+            max_pending_per_workspace=settings.INGESTION_MAX_PENDING_JOBS_PER_WORKSPACE,
+            max_pending_global=settings.INGESTION_MAX_PENDING_JOBS_GLOBAL,
+        )
+    except DocumentStorageError as err:
+        cause = getattr(err, "__cause__", None)
+        if getattr(cause, "errno", None) == errno.ENOSPC or "No space left" in str(err):
+            raise InsufficientDiskHeadroomError("Insufficient storage capacity available to persist upload.") from err
+        raise
+    finally:
+        disk_mgr.release(reserved)
+
+    # Notify worker ONLY after Document + IngestionJob committed cleanly
+    if auto_ingest:
+        _notify_ingestion_worker(request)
 
     return DocumentResponse.model_validate(document)
 
@@ -156,28 +152,78 @@ async def list_documents(
     "/{document_id}/ingest",
     response_model=DocumentResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Trigger or retry document ingestion",
-    description="Manually triggers or retries extraction, chunking, and embedding in the background.",
+    summary="Trigger or retry durable document ingestion",
+    description="Enqueues or returns an idempotent pending durable ingestion job unless the document is actively running.",
 )
 async def trigger_document_ingestion(
+    request: Request,
     document_id: uuid.UUID = Path(
         ...,
         description="Unique UUID identifier of the document to ingest",
     ),
-    background_tasks: BackgroundTasks = None,
     ctx: SecurityContext = Depends(require_scope(Scope.DOCUMENTS_WRITE)),
     service: DocumentService = Depends(get_document_service),
     settings: Settings = Depends(get_settings),
 ) -> DocumentResponse:
-    """Trigger or retry document ingestion."""
-    doc = service.get_document(document_id, workspace_id=ctx.workspace_id)
-    if doc.status == DocumentStatus.PROCESSING:
-        raise DocumentBusyError(f"Document '{document_id}' is currently being processed.")
+    """Trigger or idempotently inspect durable document ingestion."""
 
-    if background_tasks is not None:
-        background_tasks.add_task(run_document_ingestion_background, document_id, settings)
+    def _enqueue_or_check():
+        doc = service.get_document(document_id, workspace_id=ctx.workspace_id)
+        queue_svc = IngestionJobQueueService(service.db)
+        active_job = queue_svc.get_active_job_for_document(doc.id, workspace_id=ctx.workspace_id)
+
+        if active_job is not None:
+            if active_job.status == IngestionJobStatus.RUNNING:
+                raise DocumentBusyError(f"Document '{document_id}' is currently being processed.")
+            # Already QUEUED or RETRY_WAIT: idempotent return
+            return doc, (active_job.status == IngestionJobStatus.QUEUED)
+
+        if doc.status == DocumentStatus.PROCESSING:
+            raise DocumentBusyError(f"Document '{document_id}' is currently being processed.")
+
+        job, _ = queue_svc.enqueue_job(
+            workspace_id=ctx.workspace_id,
+            document_id=doc.id,
+            max_attempts=settings.INGESTION_MAX_ATTEMPTS,
+            max_pending_per_workspace=settings.INGESTION_MAX_PENDING_JOBS_PER_WORKSPACE,
+            max_pending_global=settings.INGESTION_MAX_PENDING_JOBS_GLOBAL,
+            commit=True,
+        )
+        return doc, (job.status == IngestionJobStatus.QUEUED)
+
+    doc, should_notify = await run_in_threadpool(_enqueue_or_check)
+    if should_notify:
+        _notify_ingestion_worker(request)
 
     return DocumentResponse.model_validate(doc)
+
+
+@router.get(
+    "/{document_id}/ingestion",
+    response_model=DocumentIngestionStatusResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Retrieve durable ingestion job status",
+    description="Returns sanitized ingestion job lifecycle metadata scoped strictly to the caller's workspace.",
+)
+def get_document_ingestion_status(
+    document_id: uuid.UUID = Path(
+        ...,
+        description="Unique UUID identifier of the document",
+    ),
+    ctx: SecurityContext = Depends(require_scope(Scope.DOCUMENTS_READ)),
+    service: DocumentService = Depends(get_document_service),
+) -> DocumentIngestionStatusResponse:
+    """Retrieve document ingestion status without exposing attempt tokens, worker IDs, or traces."""
+    doc = service.get_document(document_id, workspace_id=ctx.workspace_id)
+    job = IngestionJobQueueService(service.db).get_latest_job_for_document(
+        doc.id,
+        workspace_id=ctx.workspace_id,
+    )
+    return DocumentIngestionStatusResponse(
+        document_id=doc.id,
+        document_status=doc.status,
+        job=IngestionJobPublicStatus.model_validate(job) if job is not None else None,
+    )
 
 
 @router.get(
@@ -205,7 +251,10 @@ def get_document(
     response_model=DocumentDeleteResponse,
     status_code=status.HTTP_200_OK,
     summary="Delete a document",
-    description="Removes the document database record and unlinks its underlying file from storage with ownership enforcement.",
+    description=(
+        "Fences any active ingestion job, removes the document database record "
+        "(cascading jobs/chunks/embeddings), and unlinks its underlying storage file."
+    ),
 )
 def delete_document(
     document_id: uuid.UUID = Path(
@@ -216,10 +265,7 @@ def delete_document(
     service: DocumentService = Depends(get_document_service),
 ) -> DocumentDeleteResponse:
     """Delete document record and associated file storage."""
-    try:
-        service.delete_document(document_id, ctx=ctx)
-    except TypeError:
-        service.delete_document(document_id)
+    service.delete_document(document_id, ctx=ctx)
     return DocumentDeleteResponse(
         id=document_id,
         status="deleted",

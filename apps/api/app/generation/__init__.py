@@ -73,7 +73,10 @@ def get_generation_provider(settings: Settings | None = None) -> GenerationProvi
                 base_url=app_settings.OLLAMA_BASE_URL,
                 model_id=model_name,
                 timeout=app_settings.OLLAMA_TIMEOUT_SECONDS,
+                connect_timeout=app_settings.OLLAMA_CONNECT_TIMEOUT_SECONDS,
                 keep_alive=app_settings.OLLAMA_KEEP_ALIVE,
+                num_ctx=app_settings.OLLAMA_NUM_CTX,
+                num_predict=app_settings.OLLAMA_NUM_PREDICT,
             )
         else:
             raise GenerationConfigurationError(

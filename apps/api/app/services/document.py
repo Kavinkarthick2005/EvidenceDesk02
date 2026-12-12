@@ -17,9 +17,13 @@ transaction. Therefore:
    request-scoped session without unrelated uncommitted state.
 """
 
+from datetime import datetime, timezone
 import hashlib
 import logging
 from pathlib import Path
+import threading
+import time
+from typing import Any
 import uuid
 
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
@@ -29,6 +33,7 @@ import sqlalchemy as sa
 from app.auth.schemas import SecurityContext
 from app.core.config import Settings, get_settings
 from app.models.document import Document, DocumentStatus
+from app.models.ingestion_job import IngestionJob
 from app.models.workspace import DEFAULT_WORKSPACE_ID
 from app.services.exceptions import (
     DocumentNotFoundError,
@@ -38,8 +43,10 @@ from app.services.exceptions import (
     DocumentStorageError,
     DocumentValidationError,
     EmptyDocumentError,
+    IngestionJobError,
     UnsupportedDocumentTypeError,
 )
+from app.services.ingestion_queue import IngestionJobQueueService
 from app.storage import get_storage_service
 from app.storage.exceptions import (
     StorageError,
@@ -50,6 +57,10 @@ from app.storage.exceptions import (
 from app.storage.interface import StorageService
 
 logger = logging.getLogger(__name__)
+
+_ACTIVE_UPLOAD_LOCK = threading.Lock()
+_ACTIVE_UPLOAD_KEYS: set[str] = set()
+_UNSET: Any = object()
 
 
 class DocumentService:
@@ -149,6 +160,12 @@ class DocumentService:
         content_type: str,
         workspace_id: uuid.UUID = DEFAULT_WORKSPACE_ID,
         created_by_user_id: uuid.UUID | None = None,
+        *,
+        commit: bool = True,
+        enqueue_job: bool = False,
+        max_attempts: int | None = None,
+        max_pending_per_workspace: int | None = None,
+        max_pending_global: int | None = None,
     ) -> Document:
         """Validate, store, and record a new document.
 
@@ -178,7 +195,15 @@ class DocumentService:
             DocumentPersistenceError: If database commit fails.
             DocumentStorageError: If storage write fails.
         """
-        # 1. Validate filename
+        # 1. Validate workspace and filename
+        if workspace_id is None:
+            raise DocumentValidationError("workspace_id is required to create a document.")
+        if not isinstance(workspace_id, uuid.UUID):
+            try:
+                workspace_id = uuid.UUID(str(workspace_id))
+            except (ValueError, TypeError) as err:
+                raise DocumentValidationError(f"Invalid workspace_id '{workspace_id}'.") from err
+
         if not isinstance(original_filename, str) or not original_filename.strip():
             raise EmptyDocumentError("Original filename cannot be empty or whitespace-only.")
 
@@ -225,6 +250,44 @@ class DocumentService:
         except StorageError as err:
             raise DocumentStorageError(f"Failed to store file content: {err}") from err
 
+        with _ACTIVE_UPLOAD_LOCK:
+            _ACTIVE_UPLOAD_KEYS.add(storage_key)
+
+        try:
+            return self._create_document_db(
+                cleaned_filename=cleaned_filename,
+                normalized_mime=normalized_mime,
+                size_bytes=size_bytes,
+                sha256_hash=sha256_hash,
+                storage_key=storage_key,
+                workspace_id=workspace_id,
+                created_by_user_id=created_by_user_id,
+                commit=commit,
+                enqueue_job=enqueue_job,
+                max_attempts=max_attempts,
+                max_pending_per_workspace=max_pending_per_workspace,
+                max_pending_global=max_pending_global,
+            )
+        finally:
+            with _ACTIVE_UPLOAD_LOCK:
+                _ACTIVE_UPLOAD_KEYS.discard(storage_key)
+
+    def _create_document_db(
+        self,
+        *,
+        cleaned_filename: str,
+        normalized_mime: str,
+        size_bytes: int,
+        sha256_hash: str,
+        storage_key: str,
+        workspace_id: uuid.UUID,
+        created_by_user_id: uuid.UUID | None,
+        commit: bool,
+        enqueue_job: bool,
+        max_attempts: int | None,
+        max_pending_per_workspace: int | None,
+        max_pending_global: int | None,
+    ) -> Document:
         # 6. Create database record
         doc_id = uuid.uuid4()
         document = Document(
@@ -242,11 +305,35 @@ class DocumentService:
         self.db.add(document)
 
         # 7. Database persistence with two-phase error distinction
-        # Phase A: Flush to evaluate schema constraints and database triggers.
-        # If flush fails (e.g. constraints, types), the transaction is guaranteed
-        # aborted by PostgreSQL and was never committed. Storage cleanup is safe.
+        # Phase A: Flush Document (and optional IngestionJob) inside one transaction.
+        # If flush or pre-commit enqueue fails, PostgreSQL has guaranteed aborted/rolled back
+        # and storage cleanup is safe.
         try:
             self.db.flush()
+            if enqueue_job:
+                queue_svc = IngestionJobQueueService(self.db)
+                queue_svc.enqueue_job(
+                    workspace_id=workspace_id,
+                    document_id=document.id,
+                    max_attempts=max_attempts or self.settings.INGESTION_MAX_ATTEMPTS,
+                    max_pending_per_workspace=max_pending_per_workspace,
+                    max_pending_global=max_pending_global,
+                    commit=False,
+                )
+        except IngestionJobError:
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
+            try:
+                self.storage.delete(storage_key)
+            except Exception as cleanup_err:
+                logger.error(
+                    "Storage cleanup failed for key '%s' following pre-commit job enqueue error: %s",
+                    storage_key,
+                    cleanup_err,
+                )
+            raise
         except Exception as flush_err:
             try:
                 self.db.rollback()
@@ -269,6 +356,9 @@ class DocumentService:
             raise DocumentPersistenceError(
                 f"Database persistence failed during flush: {flush_err}"
             ) from flush_err
+
+        if not commit:
+            return document
 
         # Phase B: Issue COMMIT.
         # If commit raises an OperationalError (connection severed, timeout, etc.),
@@ -324,34 +414,35 @@ class DocumentService:
     def get_document(
         self,
         document_id: uuid.UUID,
-        workspace_id: uuid.UUID | None = None,
+        workspace_id: uuid.UUID | None = DEFAULT_WORKSPACE_ID,
     ) -> Document:
-        """Retrieve a document database record by its UUID, optionally scoped to a workspace.
+        """Retrieve a document database record by its UUID, strictly scoped to a workspace.
 
         Args:
             document_id: UUID of the document.
-            workspace_id: Optional workspace UUID to strictly scope retrieval.
+            workspace_id: Owning workspace UUID to strictly scope retrieval.
 
         Returns:
             The Document ORM instance.
 
         Raises:
+            DocumentValidationError: If workspace_id is missing/None.
             DocumentNotFoundError: If the document record does not exist in the specified scope.
         """
+        if workspace_id is None:
+            raise DocumentValidationError("workspace_id is required to retrieve a document.")
+
         if not isinstance(document_id, uuid.UUID):
             try:
                 document_id = uuid.UUID(str(document_id))
             except (ValueError, TypeError) as err:
                 raise DocumentNotFoundError(f"Invalid document UUID: '{document_id}'") from err
 
-        if workspace_id is not None:
-            stmt = sa.select(Document).where(
-                Document.id == document_id,
-                Document.workspace_id == workspace_id,
-            )
-            document = self.db.execute(stmt).scalar_one_or_none()
-        else:
-            document = self.db.get(Document, document_id)
+        stmt = sa.select(Document).where(
+            Document.id == document_id,
+            Document.workspace_id == workspace_id,
+        )
+        document = self.db.execute(stmt).scalar_one_or_none()
 
         if document is None:
             raise DocumentNotFoundError(f"Document with ID '{document_id}' not found.")
@@ -375,6 +466,8 @@ class DocumentService:
         Returns:
             Tuple of (list of Document records, total count).
         """
+        if workspace_id is None:
+            raise DocumentValidationError("workspace_id is required to list documents.")
         stmt = sa.select(Document).where(Document.workspace_id == workspace_id)
         if status is not None:
             stmt = stmt.where(Document.status == status)
@@ -389,21 +482,11 @@ class DocumentService:
     def read_document_content(
         self,
         document_id: uuid.UUID,
-        workspace_id: uuid.UUID | None = None,
+        workspace_id: uuid.UUID | None = DEFAULT_WORKSPACE_ID,
     ) -> bytes:
-        """Retrieve the raw stored file bytes for a document by its ID.
-
-        Args:
-            document_id: UUID of the document.
-            workspace_id: Optional workspace UUID filter.
-
-        Returns:
-            The raw byte content of the document.
-
-        Raises:
-            DocumentNotFoundError: If the document or underlying file is missing.
-            DocumentStorageError: If reading the file fails.
-        """
+        """Retrieve the raw stored file bytes for a document by its ID."""
+        if workspace_id is None:
+            raise DocumentValidationError("workspace_id is required to read document content.")
         document = self.get_document(document_id, workspace_id=workspace_id)
 
         try:
@@ -420,7 +503,7 @@ class DocumentService:
     def delete_document(
         self,
         document_id: uuid.UUID,
-        workspace_id: uuid.UUID | None = None,
+        workspace_id: Any = _UNSET,
         ctx: SecurityContext | None = None,
     ) -> None:
         """Delete a document record from the database and unlink its underlying file.
@@ -452,8 +535,31 @@ class DocumentService:
             DocumentPersistenceError: If deleting the database record fails.
             DocumentStorageError: If removing the file from storage fails.
         """
-        effective_ws_id = ctx.workspace_id if ctx is not None else workspace_id
-        document = self.get_document(document_id, workspace_id=effective_ws_id)
+        if ctx is not None:
+            if workspace_id is not _UNSET and workspace_id != ctx.workspace_id:
+                raise DocumentPermissionDeniedError(
+                    "Inconsistent workspace context supplied for document deletion."
+                )
+            effective_ws_id = ctx.workspace_id
+        else:
+            if workspace_id is _UNSET:
+                effective_ws_id = DEFAULT_WORKSPACE_ID
+            elif workspace_id is None:
+                raise DocumentValidationError("workspace_id is required to delete a document.")
+            else:
+                effective_ws_id = workspace_id
+        bind = self.db.get_bind()
+        is_pg = bool(bind is not None and bind.dialect.name == "postgresql")
+        stmt = sa.select(Document).where(
+            Document.id == document_id,
+            Document.workspace_id == effective_ws_id,
+        )
+        if is_pg:
+            # Lock Document BEFORE IngestionJob to preserve global deadlock-free lock ordering.
+            stmt = stmt.with_for_update()
+        document = self.db.execute(stmt).scalar_one_or_none()
+        if document is None:
+            raise DocumentNotFoundError(f"Document with ID '{document_id}' not found.")
 
         if ctx is not None:
             if not ctx.can_delete_document(document.created_by_user_id):
@@ -464,8 +570,30 @@ class DocumentService:
 
         storage_key = document.storage_key
 
-        # 1. Delete database record first
+        # 1. Fence any active durable ingestion job and delete document atomically
         try:
+            has_jobs_table = bool(bind is not None and sa.inspect(bind).has_table("ingestion_jobs"))
+            if has_jobs_table:
+                queue_svc = IngestionJobQueueService(self.db)
+                active_job = queue_svc.get_active_job_for_document(
+                    document.id,
+                    workspace_id=effective_ws_id,
+                )
+                if active_job is not None:
+                    queue_svc.cancel_job(
+                        active_job.id,
+                        workspace_id=effective_ws_id,
+                        error_code="document_deleted",
+                        allow_running=True,
+                        commit=False,
+                    )
+                self.db.execute(
+                    sa.delete(IngestionJob).where(
+                        IngestionJob.document_id == document.id,
+                        IngestionJob.workspace_id == effective_ws_id,
+                    )
+                )
+
             self.db.delete(document)
             self.db.commit()
         except Exception as db_err:
@@ -477,7 +605,7 @@ class DocumentService:
                 f"Failed to delete database record for document '{document_id}': {db_err}"
             ) from db_err
 
-        # 2. Delete file from storage
+        # 2. Delete file from storage ONLY after database commit succeeded
         try:
             self.storage.delete(storage_key)
         except StorageFileNotFoundError:
@@ -493,3 +621,60 @@ class DocumentService:
             raise DocumentStorageError(
                 f"Document record '{document_id}' was removed, but failed to delete file from storage: {storage_err}"
             ) from storage_err
+
+    def reconcile_orphan_files(
+        self,
+        *,
+        min_age_seconds: float | None = None,
+        now_ts: float | None = None,
+        limit: int = 100,
+    ) -> list[str]:
+        """Safely remove aged unreferenced files inside managed storage root.
+
+        Protects concurrent in-flight uploads via `_ACTIVE_UPLOAD_KEYS` and
+        `min_age_seconds`, and verifies candidate keys against committed `documents.storage_key`.
+        """
+        list_fn = getattr(self.storage, "list_managed_files", None)
+        if not callable(list_fn):
+            return []
+
+        threshold_age = (
+            float(min_age_seconds)
+            if min_age_seconds is not None
+            else float(self.settings.INGESTION_ORPHAN_MIN_AGE_SECONDS)
+        )
+        current_ts = float(now_ts) if now_ts is not None else time.time()
+        with _ACTIVE_UPLOAD_LOCK:
+            active_keys = set(_ACTIVE_UPLOAD_KEYS)
+
+        candidates: list[str] = []
+        for key_name, mtime in list_fn():
+            if key_name in active_keys:
+                continue
+            if (current_ts - mtime) >= threshold_age:
+                candidates.append(key_name)
+                if len(candidates) >= max(1, int(limit)):
+                    break
+
+        if not candidates:
+            return []
+
+        referenced = set(
+            self.db.execute(
+                sa.select(Document.storage_key).where(Document.storage_key.in_(candidates))
+            )
+            .scalars()
+            .all()
+        )
+        deleted_keys: list[str] = []
+        for orphan_key in candidates:
+            if orphan_key in referenced:
+                continue
+            try:
+                self.storage.delete(orphan_key)
+                deleted_keys.append(orphan_key)
+            except StorageFileNotFoundError:
+                continue
+            except StorageError as exc:
+                logger.warning("Failed to remove orphan storage file '%s': %s", orphan_key, exc)
+        return deleted_keys

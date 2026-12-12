@@ -28,7 +28,7 @@ import httpx
 import pytest
 
 from app.api.deps import get_qa_service
-from app.core.config import get_settings
+from app.core.config import Settings
 from app.generation.citation import CitationValidator
 from app.generation.context import (
     ContextBuilder,
@@ -1066,7 +1066,7 @@ def test_adversarial_lexical_grounding_negation_tolerance() -> None:
 
 def test_default_mock_provider_configuration_and_compatibility() -> None:
     """Verify GENERATION_PROVIDER='mock' default is preserved and compatible with dynamic context."""
-    settings = get_settings()
+    settings = Settings(_env_file=None)
     assert settings.GENERATION_PROVIDER == "mock"
 
     chunk = _make_retrieved_chunk(

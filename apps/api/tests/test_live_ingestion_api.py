@@ -13,6 +13,7 @@ Tests end-to-end HTTP endpoints with live database persistence on evidencedesk_t
 
 from collections.abc import Generator
 from pathlib import Path
+import time
 import uuid
 
 import alembic.command
@@ -31,6 +32,7 @@ from app.main import create_app
 from app.models.chunk import Chunk
 from app.models.document import Document, DocumentStatus
 from app.models.embedding import ChunkEmbedding
+from app.models.ingestion_job import IngestionJob
 from app.services.retrieval import RetrievalService
 from app.storage import reset_storage_state
 from app.storage.local import LocalStorageService
@@ -70,7 +72,7 @@ def migrated_test_database() -> Generator[str, None, None]:
 
     alembic_cfg = Config(ALEMBIC_INI_PATH)
     alembic_cfg.set_main_option("sqlalchemy.url", test_db_url)
-    alembic.command.upgrade(alembic_cfg, "0008_add_workspace_isolation_to_documents_and_chunks")
+    alembic.command.upgrade(alembic_cfg, "head")
     yield test_db_url
 
 
@@ -113,6 +115,7 @@ def isolated_live_client(
 
     # Clean existing test data before running
     with engine.begin() as cleanup_conn:
+        cleanup_conn.execute(sa.delete(IngestionJob))
         cleanup_conn.execute(sa.delete(ChunkEmbedding))
         cleanup_conn.execute(sa.delete(Chunk))
         cleanup_conn.execute(sa.delete(Document))
@@ -142,10 +145,38 @@ def isolated_live_client(
             app_instance.dependency_overrides.clear()
             reset_storage_state()
             with engine.begin() as cleanup_conn:
+                cleanup_conn.execute(sa.delete(IngestionJob))
                 cleanup_conn.execute(sa.delete(ChunkEmbedding))
                 cleanup_conn.execute(sa.delete(Chunk))
                 cleanup_conn.execute(sa.delete(Document))
             engine.dispose()
+
+
+def _wait_for_doc_status(client: TestClient, doc_id: str, targets: set[str], timeout: float = 10.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last_data = {}
+    while time.monotonic() < deadline:
+        resp = client.get(f"/documents/{doc_id}")
+        assert resp.status_code == 200
+        last_data = resp.json()
+        if last_data["status"] in targets:
+            return last_data
+        time.sleep(0.05)
+    raise AssertionError(f"Document {doc_id} did not reach {targets} within {timeout}s (last={last_data})")
+
+
+def _wait_for_job_terminal(client: TestClient, doc_id: str, timeout: float = 10.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last_data = {}
+    while time.monotonic() < deadline:
+        resp = client.get(f"/documents/{doc_id}/ingestion")
+        assert resp.status_code == 200
+        last_data = resp.json()
+        job = last_data.get("job")
+        if job and job["status"] in {"succeeded", "failed", "cancelled"}:
+            return last_data
+        time.sleep(0.05)
+    raise AssertionError(f"Ingestion job for {doc_id} did not finish within {timeout}s (last={last_data})")
 
 
 def test_live_upload_auto_ingest_and_qa_lifecycle(
@@ -162,10 +193,9 @@ def test_live_upload_auto_ingest_and_qa_lifecycle(
     assert upload_resp.status_code == 201
     doc_id = upload_resp.json()["id"]
 
-    # 2. Verify status is READY after background task execution
-    status_resp = client.get(f"/documents/{doc_id}")
-    assert status_resp.status_code == 200
-    assert status_resp.json()["status"] == "ready"
+    # 2. Verify status reaches READY via durable worker execution
+    doc_data = _wait_for_doc_status(client, doc_id, {"ready"})
+    assert doc_data["status"] == "ready"
 
     # 3. Verify PostgreSQL database records
     with engine.connect() as conn:
@@ -246,10 +276,12 @@ def test_live_manual_ingest_and_idempotency(
     trigger_resp = client.post(f"/documents/{doc_id}/ingest")
     assert trigger_resp.status_code == 202
 
-    # Verify transition to READY
-    status_resp = client.get(f"/documents/{doc_id}")
-    assert status_resp.status_code == 200
-    assert status_resp.json()["status"] == "ready"
+    # Verify transition to READY via durable worker
+    doc_data = _wait_for_doc_status(client, doc_id, {"ready"})
+    assert doc_data["status"] == "ready"
+    job_info = _wait_for_job_terminal(client, doc_id)
+    first_job_id = job_info["job"]["id"]
+    assert job_info["job"]["status"] == "succeeded"
 
     with engine.connect() as conn:
         initial_chunk_count = conn.execute(sa.select(sa.func.count(Chunk.id))).scalar()
@@ -259,6 +291,15 @@ def test_live_manual_ingest_and_idempotency(
     # 3. Trigger manual ingestion again on READY document (idempotency test)
     retrigger_resp = client.post(f"/documents/{doc_id}/ingest")
     assert retrigger_resp.status_code == 202
+
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        st2 = client.get(f"/documents/{doc_id}/ingestion").json()
+        if st2.get("job") and st2["job"]["id"] != first_job_id and st2["job"]["status"] == "succeeded":
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("Manual re-ingestion job did not complete cleanly.")
 
     # Verify no duplicate chunks or embeddings were created
     with engine.connect() as conn:
@@ -322,9 +363,8 @@ def test_live_ingestion_failure_marks_document_failed(
     assert trigger_resp.status_code == 202
 
     # 4. Verify document status transitioned to FAILED
-    status_resp = client.get(f"/documents/{doc_id}")
-    assert status_resp.status_code == 200
-    assert status_resp.json()["status"] == "failed"
+    failed_data = _wait_for_doc_status(client, doc_id, {"failed"})
+    assert failed_data["status"] == "failed"
 
     # 5. Verify database invariants: 0 chunks and 0 embeddings created
     with engine.connect() as conn:

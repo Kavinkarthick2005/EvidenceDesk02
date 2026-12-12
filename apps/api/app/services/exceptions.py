@@ -77,6 +77,30 @@ class StaleJobRecoveryError(IngestionError):
     """Raised when stale job recovery encounters an unexpected error."""
 
 
+class IngestionJobError(IngestionError):
+    """Base exception for PostgreSQL durable ingestion queue operations."""
+
+
+class IngestionJobNotFoundError(IngestionJobError):
+    """Raised when an ingestion job cannot be found inside the target workspace."""
+
+
+class IngestionJobConflictError(IngestionJobError):
+    """Raised when an ingestion job state transition or invariant conflicts."""
+
+
+class IngestionJobLeaseError(IngestionJobError):
+    """Raised when an attempt token or lease is expired, revoked, or superseded."""
+
+
+class IngestionJobValidationError(IngestionJobError):
+    """Raised when queue parameters or sanitized error codes fail validation."""
+
+
+class QueueCapacityExceededError(IngestionJobError):
+    """Raised when workspace or global durable ingestion queue admission limits are reached."""
+
+
 class RetrievalError(Exception):
     """Base exception for all retrieval service errors."""
 
@@ -123,3 +147,47 @@ class EvaluationRunNotFoundError(EvaluationServiceError):
 
 class EvaluationPersistenceError(EvaluationServiceError):
     """Raised when persisting an evaluation run or case results fails."""
+
+
+class TenantServiceError(Exception):
+    """Base exception for tenant, membership, and API-key management operations."""
+
+
+class WorkspaceNotFoundError(TenantServiceError):
+    """Raised when a workspace does not exist or is inaccessible to the caller."""
+
+
+class WorkspaceConflictError(TenantServiceError):
+    """Raised when workspace creation/update violates uniqueness or state invariants."""
+
+
+class TenantPermissionDeniedError(TenantServiceError):
+    """Raised when caller lacks role hierarchy or scope authority for a tenant operation."""
+
+
+class TenantValidationError(TenantServiceError):
+    """Raised when tenant, membership, or API-key parameters violate validation policy."""
+
+
+class MemberNotFoundError(TenantServiceError):
+    """Raised when a workspace membership or user record does not exist."""
+
+
+class MemberConflictError(TenantServiceError):
+    """Raised when membership mutation conflicts (e.g. duplicate member or last active owner)."""
+
+
+class APIKeyNotFoundError(TenantServiceError):
+    """Raised when an API key does not exist in the workspace."""
+
+
+class APIKeyConflictError(TenantServiceError):
+    """Raised when an API key cannot be rotated or modified in its current state."""
+
+
+class UserNotFoundError(TenantServiceError):
+    """Raised when a user principal does not exist."""
+
+
+class UserConflictError(TenantServiceError):
+    """Raised when creating a user conflicts with an existing unique identifier."""

@@ -18,8 +18,7 @@ from app.embeddings.exceptions import (
 from app.models.chunk import Chunk as ChunkModel
 from app.models.document import Document
 from app.models.embedding import ChunkEmbedding
-from app.models.workspace import DEFAULT_WORKSPACE_ID
-from app.services.exceptions import ChunkPersistenceError
+from app.services.exceptions import ChunkPersistenceError, DocumentNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +83,7 @@ class EmbeddingService:
         chunks: Sequence[ChunkModel],
         vectors: Sequence[list[float]],
         commit: bool = True,
+        workspace_id: uuid.UUID | None = None,
     ) -> list[ChunkEmbedding]:
         """Stage and optionally commit ChunkEmbedding records for persisted chunks.
 
@@ -93,12 +93,14 @@ class EmbeddingService:
             vectors: Corresponding pre-computed float vectors matching chunks.
             commit: If True, commits the transaction. If False (default for coordinated ingestion),
                 flushes records to enforce constraints and populate IDs without committing.
+            workspace_id: Optional workspace UUID enforced against the parent document and chunks.
 
         Returns:
             List of ChunkEmbedding ORM instances.
 
         Raises:
-            ChunkPersistenceError: If flush or commit fails.
+            DocumentNotFoundError: If the document does not exist in the specified workspace.
+            ChunkPersistenceError: If flush/commit fails or workspace ownership is missing/mismatched.
         """
         doc_uuid = uuid.UUID(str(document_id)) if not isinstance(document_id, uuid.UUID) else document_id
 
@@ -115,16 +117,41 @@ class EmbeddingService:
                 f"Provider dimension {dimension} does not match required schema dimension 384."
             )
 
-        doc = self.db.get(Document, doc_uuid)
-        doc_ws_id = getattr(doc, "workspace_id", None) or DEFAULT_WORKSPACE_ID
+        if workspace_id is not None:
+            doc = self.db.execute(
+                sa.select(Document).where(
+                    Document.id == doc_uuid,
+                    Document.workspace_id == workspace_id,
+                )
+            ).scalar_one_or_none()
+        else:
+            doc = self.db.get(Document, doc_uuid)
+
+        if doc is None:
+            raise DocumentNotFoundError(f"Document with ID '{doc_uuid}' not found.")
+
+        doc_ws_id = getattr(doc, "workspace_id", None)
+        if doc_ws_id is None:
+            raise ChunkPersistenceError(
+                f"Document '{doc_uuid}' lacks workspace ownership; failing closed."
+            )
 
         orm_embeddings: list[ChunkEmbedding] = []
         for chunk, vector in zip(chunks, vectors, strict=True):
-            chunk_ws_id = getattr(chunk, "workspace_id", None) or doc_ws_id
+            chunk_ws_id = getattr(chunk, "workspace_id", None)
+            if chunk_ws_id is None:
+                raise ChunkPersistenceError(
+                    f"Chunk '{chunk.id}' lacks workspace ownership; failing closed."
+                )
+            if chunk_ws_id != doc_ws_id:
+                raise ChunkPersistenceError(
+                    f"Cross-workspace embedding mismatch: chunk '{chunk.id}' workspace '{chunk_ws_id}' "
+                    f"does not match document '{doc_uuid}' workspace '{doc_ws_id}'."
+                )
             embedding_record = ChunkEmbedding(
                 chunk_id=chunk.id,
                 document_id=doc_uuid,
-                workspace_id=chunk_ws_id,
+                workspace_id=doc_ws_id,
                 model_id=model_id,
                 dimension=dimension,
                 embedding=vector,
@@ -197,10 +224,13 @@ class EmbeddingService:
         self,
         document_id: uuid.UUID | str,
         model_id: str | None = None,
+        workspace_id: uuid.UUID | None = None,
     ) -> list[ChunkEmbedding]:
-        """Retrieve all persisted embeddings for a document, optionally filtered by model_id."""
+        """Retrieve all persisted embeddings for a document, optionally filtered by model_id and workspace_id."""
         doc_uuid = uuid.UUID(str(document_id)) if not isinstance(document_id, uuid.UUID) else document_id
         stmt = sa.select(ChunkEmbedding).where(ChunkEmbedding.document_id == doc_uuid)
+        if workspace_id is not None:
+            stmt = stmt.where(ChunkEmbedding.workspace_id == workspace_id)
         if model_id is not None:
             stmt = stmt.where(ChunkEmbedding.model_id == model_id)
         stmt = stmt.order_by(ChunkEmbedding.created_at)

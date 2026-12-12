@@ -62,13 +62,35 @@ def validate_target_url(raw_url: str) -> str:
 
 
 def get_target_url() -> str:
-    """Resolve target database URL respecting alembic config, environment overrides, or settings."""
+    """Resolve target migration database URL, preferring explicit migration credentials.
+
+    During test execution, never falls back to development `DATABASE_URL` or `MIGRATION_DATABASE_URL`
+    unless explicitly validated as a `*_test` database.
+    """
     url = config.get_main_option("sqlalchemy.url")
     if url and not url.startswith("driver://"):
         return validate_target_url(url)
-    if "DATABASE_URL" in os.environ and os.environ["DATABASE_URL"]:
-        return validate_target_url(os.environ["DATABASE_URL"])
-    return validate_target_url(get_settings().DATABASE_URL)
+
+    is_testing = (
+        "PYTEST_CURRENT_TEST" in os.environ
+        or os.getenv("TEST_ISOLATION_GUARD") == "1"
+        or os.getenv("APP_ENV") == "test"
+    )
+    if is_testing:
+        for env_key in ("TEST_MIGRATION_DATABASE_URL", "MIGRATION_DATABASE_URL", "TEST_DATABASE_URL", "DATABASE_URL"):
+            val = os.getenv(env_key, "").strip()
+            if val:
+                return validate_target_url(val)
+        raise RuntimeError(
+            "CRITICAL SAFETY VIOLATION: Test migration target missing. Set TEST_MIGRATION_DATABASE_URL "
+            "or TEST_DATABASE_URL pointing to a '*_test' database."
+        )
+
+    for env_key in ("MIGRATION_DATABASE_URL", "DATABASE_URL"):
+        val = os.getenv(env_key, "").strip()
+        if val:
+            return validate_target_url(val)
+    return validate_target_url(get_settings().resolved_migration_database_url)
 
 
 # Resolve database URL dynamically

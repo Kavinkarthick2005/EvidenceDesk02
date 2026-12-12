@@ -88,7 +88,7 @@ def isolated_pg_session(
     project_root = Path(__file__).resolve().parents[3]
     alembic_cfg = Config(str(project_root / "alembic.ini"))
     alembic_cfg.set_main_option("sqlalchemy.url", test_url)
-    alembic.command.upgrade(alembic_cfg, "0008_add_workspace_isolation_to_documents_and_chunks")
+    alembic.command.upgrade(alembic_cfg, "head")
 
     conn = engine.connect()
     outer_trans = conn.begin()

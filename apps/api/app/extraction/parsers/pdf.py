@@ -58,6 +58,12 @@ class PdfExtractor:
         if total_pages == 0:
             raise ExtractionEmptyError("PDF contains no pages.")
 
+        max_pages = kwargs.get("max_pages")
+        if isinstance(max_pages, int) and max_pages > 0 and total_pages > max_pages:
+            raise ExtractionMalformedError(
+                f"PDF page count ({total_pages}) exceeds maximum allowed limit ({max_pages})."
+            )
+
         elements: list[ExtractedElement] = []
         total_text_parts: list[str] = []
         total_images = 0

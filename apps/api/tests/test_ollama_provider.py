@@ -405,14 +405,15 @@ def test_ollama_empty_answer_rejected() -> None:
 
 def test_ollama_factory_registration() -> None:
     """Verify factory returns OllamaGenerationProvider when configured and preserves mock default."""
-    # 1. Default settings returns DeterministicMockGenerator
-    default_settings = Settings()
+    # 1. Default settings returns DeterministicMockGenerator (isolated from local .env)
+    default_settings = Settings(_env_file=None)
     default_provider = get_generation_provider(default_settings)
     assert isinstance(default_provider, DeterministicMockGenerator)
     assert default_provider.model_id == "mock-generator-v1"
 
     # 2. Configured GENERATION_PROVIDER="ollama" returns OllamaGenerationProvider
     ollama_settings = Settings(
+        _env_file=None,
         GENERATION_PROVIDER="ollama",
         OLLAMA_BASE_URL="http://127.0.0.1:11434",
         OLLAMA_TIMEOUT_SECONDS=45.0,

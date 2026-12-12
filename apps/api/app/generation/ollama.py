@@ -71,7 +71,10 @@ class OllamaGenerationProvider:
         base_url: str = "http://localhost:11434",
         model_id: str = "qwen3:4b",
         timeout: float = 60.0,
+        connect_timeout: float = 5.0,
         keep_alive: str | None = None,
+        num_ctx: int | None = None,
+        num_predict: int | None = None,
         client: httpx.Client | None = None,
     ) -> None:
         """Initialize Ollama generation provider.
@@ -79,17 +82,21 @@ class OllamaGenerationProvider:
         Args:
             base_url: Base URL of the local Ollama HTTP server.
             model_id: Canonical model tag installed in Ollama.
-            timeout: HTTP request timeout in seconds.
+            timeout: HTTP read/write timeout in seconds.
+            connect_timeout: TCP/TLS connection establishment timeout in seconds.
             keep_alive: Optional Ollama model keep-alive parameter (e.g. '5m').
             client: Optional injected httpx.Client (enables transport mocking in tests).
         """
         self._base_url = base_url.rstrip("/")
         self._model_id = model_id
         self._timeout = timeout
+        self._connect_timeout = connect_timeout
         self._keep_alive = keep_alive
+        self._num_ctx = num_ctx
+        self._num_predict = num_predict
         self._client = client or httpx.Client(
             base_url=self._base_url,
-            timeout=self._timeout,
+            timeout=httpx.Timeout(timeout, connect=connect_timeout, pool=connect_timeout),
         )
         self._owns_client = client is None
 
@@ -179,6 +186,12 @@ class OllamaGenerationProvider:
         # 4. Construct prompt payload with delimited untrusted evidence
         user_message_content = self._build_user_message(stripped_query, evidence, nonce=nonce)
 
+        options: dict[str, Any] = {"temperature": 0.0}
+        if self._num_ctx is not None:
+            options["num_ctx"] = int(self._num_ctx)
+        if self._num_predict is not None:
+            options["num_predict"] = int(self._num_predict)
+
         request_body: dict[str, Any] = {
             "model": self._model_id,
             "messages": [
@@ -186,9 +199,7 @@ class OllamaGenerationProvider:
                 {"role": "user", "content": user_message_content},
             ],
             "stream": False,
-            "options": {
-                "temperature": 0.0,
-            },
+            "options": options,
         }
         if self._keep_alive is not None:
             request_body["keep_alive"] = self._keep_alive

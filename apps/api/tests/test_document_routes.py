@@ -299,7 +299,7 @@ def test_delete_storage_error_returns_500_safe_message(
     """Verify storage failure during delete returns 500 without leaking internal details."""
     doc_id = uuid.uuid4()
 
-    def failing_delete(self: object, document_id: uuid.UUID) -> None:
+    def failing_delete(self: object, document_id: uuid.UUID, *args: object, **kwargs: object) -> None:
         raise DocumentStorageError("Disk I/O error unlinking /var/data/storage/root/file.txt")
 
     monkeypatch.setattr(DocumentService, "delete_document", failing_delete)

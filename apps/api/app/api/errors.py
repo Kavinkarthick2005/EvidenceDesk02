@@ -9,6 +9,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.api.middleware import get_current_request_id
+from app.core.config import get_settings
+from app.core.metrics import metrics_registry
+from app.core.resource_protection import (
+    GenerationExecutionTimeoutError,
+    GenerationSaturationError,
+    InsufficientDiskHeadroomError,
+)
 from app.evaluation.runner import (
     DatasetNotFoundError,
     EvaluationRunnerError,
@@ -21,6 +28,8 @@ from app.generation.exceptions import (
     GenerationTimeoutError,
 )
 from app.services.exceptions import (
+    APIKeyConflictError,
+    APIKeyNotFoundError,
     DocumentBusyError,
     DocumentNotFoundError,
     DocumentPermissionDeniedError,
@@ -33,14 +42,28 @@ from app.services.exceptions import (
     EvaluationPersistenceError,
     EvaluationRunNotFoundError,
     EvaluationServiceError,
+    IngestionJobConflictError,
+    IngestionJobLeaseError,
+    IngestionJobNotFoundError,
+    IngestionJobValidationError,
     InvalidQueryError,
     InvalidScoreThresholdError,
     InvalidTopKError,
+    MemberConflictError,
+    MemberNotFoundError,
+    QueueCapacityExceededError,
     RerankerCandidateLimitError,
     RerankerConfigurationError,
     RerankerDisabledError,
     RetrievalError,
+    TenantPermissionDeniedError,
+    TenantServiceError,
+    TenantValidationError,
     UnsupportedDocumentTypeError,
+    UserConflictError,
+    UserNotFoundError,
+    WorkspaceConflictError,
+    WorkspaceNotFoundError,
 )
 
 logger = logging.getLogger(__name__)
@@ -51,12 +74,19 @@ def _error_response(
     status_code: int,
     detail: Any,
     headers: dict[str, str] | None = None,
+    error_code: str | None = None,
 ) -> JSONResponse:
     """Construct a sanitized JSON error response enriched with correlation ID."""
     req_id = getattr(request.state, "request_id", None) or get_current_request_id()
     resp_headers = dict(headers or {})
     if req_id and req_id != "-":
         resp_headers["X-Request-ID"] = req_id
+
+    settings_provider = request.app.dependency_overrides.get(get_settings, get_settings)
+    if getattr(settings_provider(), "METRICS_ENABLED", True):
+        s_class = f"{status_code // 100}xx" if 200 <= status_code < 600 else "other"
+        code_label = error_code or f"http_{status_code}"
+        metrics_registry.http_errors_total.inc(error_code=code_label, status_class=s_class)
 
     content: dict[str, Any] = {"detail": detail}
     if req_id and req_id != "-":
@@ -278,6 +308,111 @@ def register_exception_handlers(app: FastAPI) -> None:
         logger.error("Evaluation service failure: %s", exc, exc_info=True)
         return _error_response(
             request, status.HTTP_500_INTERNAL_SERVER_ERROR, "An internal error occurred during evaluation."
+        )
+
+    @app.exception_handler(WorkspaceNotFoundError)
+    @app.exception_handler(MemberNotFoundError)
+    @app.exception_handler(APIKeyNotFoundError)
+    @app.exception_handler(UserNotFoundError)
+    async def tenant_not_found_handler(
+        request: Request,
+        exc: TenantServiceError,
+    ) -> JSONResponse:
+        return _error_response(request, status.HTTP_404_NOT_FOUND, str(exc))
+
+    @app.exception_handler(TenantPermissionDeniedError)
+    async def tenant_permission_denied_handler(
+        request: Request,
+        exc: TenantPermissionDeniedError,
+    ) -> JSONResponse:
+        return _error_response(request, status.HTTP_403_FORBIDDEN, str(exc))
+
+    @app.exception_handler(WorkspaceConflictError)
+    @app.exception_handler(MemberConflictError)
+    @app.exception_handler(APIKeyConflictError)
+    @app.exception_handler(UserConflictError)
+    async def tenant_conflict_handler(
+        request: Request,
+        exc: TenantServiceError,
+    ) -> JSONResponse:
+        return _error_response(request, status.HTTP_409_CONFLICT, str(exc))
+
+    @app.exception_handler(TenantValidationError)
+    async def tenant_validation_handler(
+        request: Request,
+        exc: TenantValidationError,
+    ) -> JSONResponse:
+        return _error_response(request, status.HTTP_400_BAD_REQUEST, str(exc))
+
+    @app.exception_handler(QueueCapacityExceededError)
+    async def queue_capacity_handler(
+        request: Request,
+        exc: QueueCapacityExceededError,
+    ) -> JSONResponse:
+        return _error_response(
+            request,
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            str(exc),
+            headers={"Retry-After": "5"},
+        )
+
+    @app.exception_handler(IngestionJobNotFoundError)
+    async def ingestion_job_not_found_handler(
+        request: Request,
+        exc: IngestionJobNotFoundError,
+    ) -> JSONResponse:
+        return _error_response(request, status.HTTP_404_NOT_FOUND, str(exc))
+
+    @app.exception_handler(IngestionJobConflictError)
+    @app.exception_handler(IngestionJobLeaseError)
+    async def ingestion_job_conflict_handler(
+        request: Request,
+        exc: Exception,
+    ) -> JSONResponse:
+        return _error_response(request, status.HTTP_409_CONFLICT, str(exc))
+
+    @app.exception_handler(IngestionJobValidationError)
+    async def ingestion_job_validation_handler(
+        request: Request,
+        exc: IngestionJobValidationError,
+    ) -> JSONResponse:
+        return _error_response(request, status.HTTP_400_BAD_REQUEST, str(exc))
+
+    @app.exception_handler(GenerationSaturationError)
+    async def generation_saturation_handler(
+        request: Request,
+        exc: GenerationSaturationError,
+    ) -> JSONResponse:
+        return _error_response(
+            request,
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            str(exc),
+            headers={"Retry-After": "5"},
+            error_code="generation_saturated",
+        )
+
+    @app.exception_handler(GenerationExecutionTimeoutError)
+    async def generation_execution_timeout_handler(
+        request: Request,
+        exc: GenerationExecutionTimeoutError,
+    ) -> JSONResponse:
+        return _error_response(
+            request,
+            status.HTTP_504_GATEWAY_TIMEOUT,
+            str(exc),
+            error_code="generation_timeout",
+        )
+
+    @app.exception_handler(InsufficientDiskHeadroomError)
+    async def insufficient_storage_handler(
+        request: Request,
+        exc: InsufficientDiskHeadroomError,
+    ) -> JSONResponse:
+        return _error_response(
+            request,
+            status.HTTP_507_INSUFFICIENT_STORAGE,
+            str(exc),
+            error_code="insufficient_storage",
         )
 
     @app.exception_handler(HTTPException)

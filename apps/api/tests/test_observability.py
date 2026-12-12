@@ -147,6 +147,10 @@ class TestRequestObservability:
         """Readiness probe returns 200 when database connectivity succeeds."""
         mock_session = MagicMock()
         obs_client.app.dependency_overrides[get_db_session] = lambda: mock_session
+        obs_client.app.dependency_overrides[get_settings] = lambda: Settings(
+            EXPECTED_ALEMBIC_REVISION=None,
+            _env_file=None,
+        )
 
         resp = obs_client.get("/ready")
         assert resp.status_code == 200

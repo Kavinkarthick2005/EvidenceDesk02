@@ -98,8 +98,12 @@ def authenticate_api_key(
     if not member.is_active:
         raise AuthenticationError("Workspace membership is inactive or revoked.")
 
-    # 7. Effective scopes calculation
-    effective_scopes = get_effective_scopes(member.role, key.scopes)
+    # 7. Effective scopes calculation (workspace role ceiling; superuser only unlocks explicit global scopes)
+    effective_scopes = get_effective_scopes(
+        member.role,
+        key.scopes,
+        is_superuser=user.is_superuser,
+    )
 
     # 8. Update last_used_at
     if update_last_used:
@@ -116,5 +120,6 @@ def authenticate_api_key(
         effective_scopes=effective_scopes,
         is_superuser=user.is_superuser,
         api_key_id=key.id,
+        is_legacy_static=False,
     )
 

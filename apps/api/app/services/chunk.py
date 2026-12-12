@@ -29,7 +29,6 @@ from sqlalchemy.orm import Session
 from app.chunking.models import Chunk as DomainChunk, ChunkingResult
 from app.models.chunk import Chunk as ChunkModel
 from app.models.document import Document
-from app.models.workspace import DEFAULT_WORKSPACE_ID
 from app.services.exceptions import (
     ChunkPersistenceError,
     ChunkValidationError,
@@ -60,15 +59,33 @@ class ChunkPersistenceService:
         except (ValueError, TypeError) as err:
             raise DocumentNotFoundError(f"Invalid document UUID: '{document_id}'") from err
 
-    def _ensure_document_exists(self, document_id: uuid.UUID) -> Document:
-        """Verify the parent document exists in the database.
+    def _ensure_document_exists(
+        self,
+        document_id: uuid.UUID,
+        workspace_id: uuid.UUID | None = None,
+    ) -> Document:
+        """Verify the parent document exists in the database and optional workspace scope.
 
         Raises:
-            DocumentNotFoundError: If the document is not found.
+            DocumentNotFoundError: If the document is not found in the requested scope.
+            ChunkPersistenceError: If the document lacks valid workspace ownership.
         """
-        document = self.db.get(Document, document_id)
+        if workspace_id is not None:
+            stmt = sa.select(Document).where(
+                Document.id == document_id,
+                Document.workspace_id == workspace_id,
+            )
+            document = self.db.execute(stmt).scalar_one_or_none()
+        else:
+            document = self.db.get(Document, document_id)
+
         if document is None:
             raise DocumentNotFoundError(f"Document with ID '{document_id}' not found.")
+
+        if getattr(document, "workspace_id", None) is None:
+            raise ChunkPersistenceError(
+                f"Document '{document_id}' lacks workspace ownership; failing closed."
+            )
         return document
 
     def _extract_chunk_list(
@@ -84,6 +101,7 @@ class ChunkPersistenceService:
         self,
         target_document_id: uuid.UUID,
         raw_chunks: list[DomainChunk | ChunkModel | dict[str, Any]],
+        expected_workspace_id: uuid.UUID | None = None,
     ) -> list[dict[str, Any]]:
         """Validate and normalize a list of chunk data before database execution.
 
@@ -177,7 +195,7 @@ class ChunkPersistenceService:
                     f"{end_offset - start_offset}) inconsistent with character_count ({char_count})."
                 )
 
-            # 5. Document ID consistency
+            # 5. Document ID and workspace consistency
             item_doc_id = data.get("document_id")
             if item_doc_id is not None:
                 parsed_item_doc_id = self._normalize_uuid(item_doc_id)
@@ -185,6 +203,15 @@ class ChunkPersistenceService:
                     raise ChunkValidationError(
                         f"Chunk at position {idx} has document_id '{parsed_item_doc_id}' "
                         f"which does not match target document_id '{target_document_id}'."
+                    )
+
+            item_ws_id = data.get("workspace_id")
+            if item_ws_id is not None and expected_workspace_id is not None:
+                parsed_item_ws_id = self._normalize_uuid(item_ws_id)
+                if parsed_item_ws_id != expected_workspace_id:
+                    raise ChunkValidationError(
+                        f"Chunk at position {idx} has workspace_id '{parsed_item_ws_id}' "
+                        f"which does not match document workspace_id '{expected_workspace_id}'."
                     )
 
             # 6. Structural metadata checks (page numbers and headings)
@@ -254,6 +281,7 @@ class ChunkPersistenceService:
         replace: bool = True,
         allow_empty: bool = False,
         commit: bool = True,
+        workspace_id: uuid.UUID | None = None,
     ) -> list[ChunkModel]:
         """Validate and persist chunks for a document atomically.
 
@@ -277,7 +305,8 @@ class ChunkPersistenceService:
             ChunkPersistenceError: If database persistence or commit fails.
         """
         doc_uuid = self._normalize_uuid(document_id)
-        doc = self._ensure_document_exists(doc_uuid)
+        doc = self._ensure_document_exists(doc_uuid, workspace_id=workspace_id)
+        doc_workspace_id = doc.workspace_id
 
         chunk_list = self._extract_chunk_list(chunks)
 
@@ -289,7 +318,12 @@ class ChunkPersistenceService:
                 )
             if replace:
                 try:
-                    self.db.execute(sa.delete(ChunkModel).where(ChunkModel.document_id == doc_uuid))
+                    self.db.execute(
+                        sa.delete(ChunkModel).where(
+                            ChunkModel.document_id == doc_uuid,
+                            ChunkModel.workspace_id == doc_workspace_id,
+                        )
+                    )
                     if commit:
                         self.db.commit()
                     else:
@@ -318,17 +352,25 @@ class ChunkPersistenceService:
             return []
 
         # Validate chunk contents and ordering before making any database modifications
-        validated_chunks = self._validate_chunk_data(doc_uuid, chunk_list)
+        validated_chunks = self._validate_chunk_data(
+            doc_uuid,
+            chunk_list,
+            expected_workspace_id=doc_workspace_id,
+        )
 
         # Phase A: Mutate and flush within a single transaction.
         # Deleting old chunk set, staging new chunks, and evaluating constraints/triggers.
         # If any failure occurs during delete, add, or flush, rollback preserves intact prior state.
         try:
             if replace:
-                self.db.execute(sa.delete(ChunkModel).where(ChunkModel.document_id == doc_uuid))
+                self.db.execute(
+                    sa.delete(ChunkModel).where(
+                        ChunkModel.document_id == doc_uuid,
+                        ChunkModel.workspace_id == doc_workspace_id,
+                    )
+                )
 
             orm_chunks: list[ChunkModel] = []
-            doc_workspace_id = getattr(doc, "workspace_id", None) or DEFAULT_WORKSPACE_ID
             for item in validated_chunks:
                 chunk_record = ChunkModel(
                     id=item["id"],
@@ -419,69 +461,93 @@ class ChunkPersistenceService:
 
         return orm_chunks
 
-    def get_chunks(self, document_id: uuid.UUID | str) -> list[ChunkModel]:
+    def get_chunks(
+        self,
+        document_id: uuid.UUID | str,
+        workspace_id: uuid.UUID | None = None,
+    ) -> list[ChunkModel]:
         """Retrieve all persisted chunks for a document in ascending chunk_index order.
 
         Args:
             document_id: UUID of the parent document.
+            workspace_id: Optional workspace UUID to strictly scope retrieval.
 
         Returns:
             List of Chunk ORM instances ordered by chunk_index ASC.
 
         Raises:
-            DocumentNotFoundError: If the document does not exist.
+            DocumentNotFoundError: If the document does not exist in scope.
         """
         doc_uuid = self._normalize_uuid(document_id)
-        doc = self._ensure_document_exists(doc_uuid)
+        doc = self._ensure_document_exists(doc_uuid, workspace_id=workspace_id)
 
         statement = (
             sa.select(ChunkModel)
-            .where(ChunkModel.document_id == doc_uuid)
+            .where(
+                ChunkModel.document_id == doc_uuid,
+                ChunkModel.workspace_id == doc.workspace_id,
+            )
             .order_by(ChunkModel.chunk_index.asc())
         )
         return list(self.db.scalars(statement).all())
 
-    def get_chunk_count(self, document_id: uuid.UUID | str) -> int:
+    def get_chunk_count(
+        self,
+        document_id: uuid.UUID | str,
+        workspace_id: uuid.UUID | None = None,
+    ) -> int:
         """Count the total number of persisted chunks for a document.
 
         Args:
             document_id: UUID of the parent document.
+            workspace_id: Optional workspace UUID to strictly scope count.
 
         Returns:
             Total number of chunks.
 
         Raises:
-            DocumentNotFoundError: If the document does not exist.
+            DocumentNotFoundError: If the document does not exist in scope.
         """
         doc_uuid = self._normalize_uuid(document_id)
-        doc = self._ensure_document_exists(doc_uuid)
+        doc = self._ensure_document_exists(doc_uuid, workspace_id=workspace_id)
 
         statement = (
             sa.select(sa.func.count())
             .select_from(ChunkModel)
-            .where(ChunkModel.document_id == doc_uuid)
+            .where(
+                ChunkModel.document_id == doc_uuid,
+                ChunkModel.workspace_id == doc.workspace_id,
+            )
         )
         return self.db.scalar(statement) or 0
 
-    def delete_chunks(self, document_id: uuid.UUID | str) -> int:
+    def delete_chunks(
+        self,
+        document_id: uuid.UUID | str,
+        workspace_id: uuid.UUID | None = None,
+    ) -> int:
         """Delete all chunks for a document and commit the change.
 
         Args:
             document_id: UUID of the parent document.
+            workspace_id: Optional workspace UUID to strictly scope deletion.
 
         Returns:
             Count of chunks deleted.
 
         Raises:
-            DocumentNotFoundError: If the document does not exist.
+            DocumentNotFoundError: If the document does not exist in scope.
             ChunkPersistenceError: If database delete/commit fails.
         """
         doc_uuid = self._normalize_uuid(document_id)
-        doc = self._ensure_document_exists(doc_uuid)
+        doc = self._ensure_document_exists(doc_uuid, workspace_id=workspace_id)
 
         try:
             result = self.db.execute(
-                sa.delete(ChunkModel).where(ChunkModel.document_id == doc_uuid)
+                sa.delete(ChunkModel).where(
+                    ChunkModel.document_id == doc_uuid,
+                    ChunkModel.workspace_id == doc.workspace_id,
+                )
             )
             self.db.commit()
             return result.rowcount  # type: ignore[return-value]

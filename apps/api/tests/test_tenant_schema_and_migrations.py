@@ -553,8 +553,8 @@ def test_phase3_authentication_service_live(pg_test_engine: sa.Engine) -> None:
     db_url = get_isolated_test_database_url()
     cfg = get_alembic_config(db_url)
 
-    # Upgrade to 0008 to have identity tables
-    alembic.command.upgrade(cfg, "0008_add_workspace_isolation_to_documents_and_chunks")
+    # Upgrade to head so identity tables and latest columns match active ORM models
+    alembic.command.upgrade(cfg, "head")
 
     session_factory = sessionmaker(bind=pg_test_engine)
     db: Session = session_factory()

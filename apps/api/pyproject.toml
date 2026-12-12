@@ -9,6 +9,7 @@ description = "EvidenceDesk backend API"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
+    "python-multipart>=0.0.9",
     "starlette>=0.46.0,<1.0.0",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.2.0",
@@ -29,6 +30,11 @@ test = [
     "pytest>=8.0.0",
     "ruff>=0.5.0",
 ]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+exclude = ["alembic*", "tests*"]
 
 [tool.setuptools.package-data]
 "app.chunking" = ["assets/*.tiktoken"]
